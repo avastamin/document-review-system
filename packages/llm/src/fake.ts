@@ -1,7 +1,7 @@
 import type { ExtractionOutput } from "@drs/shared";
 import { parseOutput } from "./output.js";
 import { buildPrompt } from "./prompt.js";
-import { LlmError, type ExtractionRequest, type ExtractionResult, type LlmClient } from "./types.js";
+import { LlmError, type ExtractOptions, type ExtractionRequest, type ExtractionResult, type LlmClient } from "./types.js";
 
 export const FAKE_FAILURES = ["none", "error", "malformed", "hallucinate"] as const;
 export type FakeFailure = (typeof FAKE_FAILURES)[number];
@@ -41,16 +41,32 @@ function reportNothing(request: ExtractionRequest): ExtractionOutput {
   };
 }
 
+// Waits like a slow provider would, but stops at once when aborted.
+function abortableDelay(ms: number, signal: AbortSignal | undefined, prompt: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new LlmError("fake LLM call aborted", prompt));
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(timer);
+        reject(new LlmError("fake LLM call aborted", prompt));
+      },
+      { once: true },
+    );
+  });
+}
+
 /** Deterministic stand-in for a real provider, used by tests and drills. */
 export class FakeLlmClient implements LlmClient {
   readonly model = "fake";
 
   constructor(private readonly options: FakeLlmOptions = {}) {}
 
-  async extract(request: ExtractionRequest): Promise<ExtractionResult> {
+  async extract(request: ExtractionRequest, options: ExtractOptions = {}): Promise<ExtractionResult> {
     const prompt = JSON.stringify(buildPrompt(request), null, 2);
     const delayMs = this.options.delayMs ?? 0;
-    if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+    if (delayMs > 0) await abortableDelay(delayMs, options.signal, prompt);
 
     switch (this.options.failure ?? "none") {
       case "error":

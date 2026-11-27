@@ -52,6 +52,10 @@ services:
     ports:
       - "3000:3000"
     depends_on:
+      # Direct dependency on postgres (not only through migrate) so Compose
+      # stops this service before postgres, letting a graceful shutdown still
+      # write to the database.
+      postgres: { condition: service_healthy }
       migrate: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
     healthcheck:
@@ -76,7 +80,7 @@ services:
       FAKE_LLM_DELAY_MS: ${FAKE_LLM_DELAY_MS:-10000}
       FAKE_LLM_FAILURE: ${FAKE_LLM_FAILURE:-none}
       # Recovery tuning; drills shorten these from the command line.
-      LEASE_SECONDS: ${LEASE_SECONDS:-90}
+      LEASE_SECONDS: ${LEASE_SECONDS:-60}
       RECONCILE_INTERVAL_SECONDS: ${RECONCILE_INTERVAL_SECONDS:-30}
       MAX_EXPIRED_LEASES: ${MAX_EXPIRED_LEASES:-3}
     # ANTHROPIC_API_KEY comes from .env. A missing .env or key does not stop
@@ -85,6 +89,10 @@ services:
       - path: .env
         required: false
     depends_on:
+      # Direct dependency on postgres (not only through migrate) so Compose
+      # stops this service before postgres, letting a graceful shutdown still
+      # write to the database.
+      postgres: { condition: service_healthy }
       migrate: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
     restart: unless-stopped

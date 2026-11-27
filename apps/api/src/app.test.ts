@@ -95,6 +95,7 @@ describe("POST /documents", () => {
       ]),
     });
     expect(res.statusCode).toBe(413);
+    expect(res.json()).toEqual({ error: "request file too large" });
   });
 });
 
@@ -149,5 +150,55 @@ describe("POST /documents/:id/retry", () => {
   it("returns 404 for an unknown document", async () => {
     const res = await app.inject({ method: "POST", url: "/documents/doc-nope/retry" });
     expect(res.statusCode).toBe(404);
+  });
+});
+
+describe("error handler", () => {
+  // A pool stand-in whose every query fails the given way, plus a log sink.
+  async function appWithFailingDb(error: Error & { code?: string }) {
+    const lines: string[] = [];
+    const failing = { query: async () => Promise.reject(error) } as unknown as pg.Pool;
+    const instance = buildApp({
+      pool: failing,
+      enqueue,
+      fieldDefinitions: await loadFieldDefinitions(),
+      maxUploadBytes: 1024,
+      logger: { level: "error", stream: { write: (line: string) => void lines.push(line) } },
+    });
+    return { instance, lines };
+  }
+
+  it("turns an unreachable database into a generic 503, logging the details", async () => {
+    const error = Object.assign(new Error("connect ECONNREFUSED 10.1.2.3:5432"), { code: "ECONNREFUSED" });
+    const { instance, lines } = await appWithFailingDb(error);
+    const res = await instance.inject({ method: "GET", url: "/health" });
+    expect(res.statusCode).toBe(503);
+    expect(res.json()).toEqual({ error: "service temporarily unavailable, please retry", requestId: expect.any(String) });
+    expect(res.body).not.toMatch(/10\.1\.2\.3|ECONNREFUSED|5432/);
+    // The server log has the full error, under the same request id.
+    expect(lines.join("")).toContain("connect ECONNREFUSED 10.1.2.3:5432");
+    expect(lines.join("")).toContain(res.json().requestId);
+    await instance.close();
+  });
+
+  it("treats a dropped Postgres connection as unavailable too", async () => {
+    const { instance } = await appWithFailingDb(
+      Object.assign(new Error("terminating connection due to administrator command"), { code: "57P01" }),
+    );
+    expect((await instance.inject({ method: "GET", url: "/health" })).statusCode).toBe(503);
+    await instance.close();
+  });
+
+  it("turns any other internal error into a generic 500 with no SQL in the body", async () => {
+    const error = Object.assign(new Error('relation "documents" does not exist: SELECT * FROM documents WHERE id = $1'), {
+      code: "42P01",
+    });
+    const { instance, lines } = await appWithFailingDb(error);
+    const res = await instance.inject({ method: "GET", url: "/health" });
+    expect(res.statusCode).toBe(500);
+    expect(res.json()).toEqual({ error: "internal server error", requestId: expect.any(String) });
+    expect(res.body).not.toMatch(/relation|SELECT|documents|42P01/);
+    expect(lines.join("")).toContain('relation \\"documents\\" does not exist');
+    await instance.close();
   });
 });

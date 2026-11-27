@@ -6,7 +6,7 @@ Run on 2026-11-27 against the real `docker compose` stack, from a clean `docker 
 LLM_PROVIDER=fake FAKE_LLM_DELAY_MS=20000 LEASE_SECONDS=30 docker compose up -d worker
 ```
 
-Drill 4 also used the real Anthropic client. Settings: lease 30 s (default 90 s, shortened so drills finish sooner), reconciler every 30 s (default), 3 expired leases in a row before a version fails (default). Lease times in the snapshots are UTC.
+Drill 4 also used the real Anthropic client. Settings for drills 1 to 8: lease 30 s (the default was then 90 s, now 60 s; shortened so drills finish sooner), reconciler every 30 s (default), 3 expired leases in a row before a version fails (default). Lease times in the snapshots are UTC.
 
 Before the drills, one review was inserted by hand (`reviews.id = 1`, approving value 1) to check that no drill touches reviews. After every drill: **reviews: 1, duplicate `(version_id, field_key)` pairs: 0.**
 
@@ -26,6 +26,26 @@ Legend: `attempts` is the claim counter (also the fencing token). `exp` is conse
 | 8 | Stop Postgres mid-extraction | Pass. The worker survived the outage; after Postgres returned, the reconciler requeued the expired lease and attempt 2 completed |
 
 **What went wrong the first time:** no drill found a fault in the system. The first run of drill 6 was invalid because of a bug in my drill script: in zsh, `set -- $c` does not split words, so every upload was sent with type `"invoice notes.txt"` and correctly rejected with 400 "type must be one of". After fixing the script (arguments passed explicitly), the drill ran as intended. In drill 4, malformed LLM output was stored as a multi-line zod message; the message is now one line (`fields: Invalid input: expected array, received string`).
+
+## Recovery time after graceful shutdown (M3 follow-up)
+
+Added after M3: on SIGTERM the worker stops taking jobs, aborts in-flight extractions, and each aborted attempt puts its own row back to `queued` (fenced on its attempt number; `expired_leases` untouched). The released versions are re-enqueued after the worker's BullMQ connection is closed. The default lease is now 60 s.
+
+Measured with **default settings** (lease 60 s, reconciler every 30 s) and the fake LLM at 20 s per extraction, so 20 s is the floor for any recovery. Time is from the disruptive command to `extracted`.
+
+| Scenario | Command | Graceful hand-back? | Time to completion | Result |
+|---|---|---|---|---|
+| (a) restart the worker | `docker compose restart worker` | yes: `version 6: released`, row `queued` immediately, `exp` 0 | **21.8 s** | extracted, attempts 2, exp 0, 5 values |
+| (b) kill the worker | `docker compose kill worker` then `start` | no (SIGKILL): lease expiry + reconciler | **82.7 s** | extracted, attempts 2, exp 1, 5 values |
+| (c) FLUSHALL + full restart | `redis-cli FLUSHALL` then `docker compose restart` | no: Postgres was already shutting down | **83.1 s** for all three | 2 versions via lease expiry (attempts 2, exp 1); the flushed queued version re-added at boot (attempts 1) |
+| (c′) FLUSHALL + stop/up | `redis-cli FLUSHALL`, `docker compose stop`, `docker compose up -d` | yes: both released before Postgres stopped | **46.7 s** for all three (11 s of it is the stack going down and up; the third version waits for a free slot at concurrency 2) | extracted, exp 0, 5/5/6 values |
+
+Notes:
+
+- **(b) is the lease path by design:** after a SIGKILL nothing can run. The last heartbeat leaves up to 60 s on the lease, the reconciler checks every 30 s, then the 20 s extraction: worst case about 110 s.
+- **(c) `docker compose restart` does not respect `depends_on` order.** Postgres received its SIGTERM at 16:47:29.607 and the worker at 16:47:29.611, so the release failed with "the database system is shutting down". The worker now logs that instead of swallowing it, and recovery falls back to lease expiry. `docker compose stop` (c′) does stop the worker before Postgres (the worker and API now declare a direct `depends_on: postgres`), and the hand-back works.
+- **(a) took 52.0 s on the first try.** The shutting-down worker re-enqueued the released version before closing its BullMQ connection; its own in-flight fetch took the new job, and `close(true)` left that job `active` until BullMQ's 30 s lock expired. That made recovery depend on BullMQ's stalled-job handling, which we do not rely on. Fix: enqueue released versions only after the worker has closed. Rerun: 21.8 s.
+- Real one-page extractions took 2.4 to 3.0 s in this run (up to 4.9 s in earlier runs). With a 60 s lease the per-attempt LLM timeout is 60 × 0.75 / 3 = 15 s.
 
 ## 1. Kill the worker mid-extraction
 

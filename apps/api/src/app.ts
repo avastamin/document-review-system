@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyServerOptions } from "fastify";
 import multipart from "@fastify/multipart";
 import type pg from "pg";
 import { z } from "zod";
@@ -12,14 +12,39 @@ export type AppDeps = {
   enqueue: Enqueue;
   fieldDefinitions: FieldDefinitions;
   maxUploadBytes: number;
-  logger?: boolean;
+  logger?: FastifyServerOptions["logger"];
 };
 
 const PDF_MAGIC = "%PDF-";
 
+// Errors meaning "the database cannot be reached right now": node network
+// errors, Postgres connection-exception (08xxx) and shutdown/startup (57P0x)
+// codes, and pg's own message for a dropped connection.
+const UNAVAILABLE_CODES = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT", "ECONNRESET", "EHOSTUNREACH"]);
+function isUnavailable(error: { code?: unknown; message?: string }): boolean {
+  const code = typeof error.code === "string" ? error.code : "";
+  return UNAVAILABLE_CODES.has(code) || code.startsWith("08") || code.startsWith("57P") || /Connection terminated/i.test(error.message ?? "");
+}
+
 export function buildApp(deps: AppDeps): FastifyInstance {
   const app = Fastify({ logger: deps.logger ?? false });
   app.register(multipart, { limits: { fileSize: deps.maxUploadBytes, files: 1, fields: 5 } });
+
+  // Client errors (4xx) keep their message: it tells the caller what to fix.
+  // Anything else gets a generic body, because internal messages can carry
+  // host names, SQL or stack details. The full error goes to the server log,
+  // tied to the response by the request id.
+  app.setErrorHandler((error: { statusCode?: number; code?: unknown; message: string }, request, reply) => {
+    const status = error.statusCode ?? 500;
+    if (status >= 400 && status < 500) {
+      return reply.code(status).send({ error: error.message });
+    }
+    request.log.error({ err: error }, "request failed");
+    if (isUnavailable(error)) {
+      return reply.code(503).send({ error: "service temporarily unavailable, please retry", requestId: request.id });
+    }
+    return reply.code(500).send({ error: "internal server error", requestId: request.id });
+  });
 
   const uploadFields = z.object({
     type: z.string().refine((t) => t in deps.fieldDefinitions, {

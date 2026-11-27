@@ -5,6 +5,7 @@ import {
   failExtraction,
   finishRun,
   heartbeat,
+  releaseClaim,
   saveParsedText,
   startRun,
   type ClaimedVersion,
@@ -25,7 +26,8 @@ export type ProcessDeps = {
 export type ProcessOutcome =
   | { outcome: "not-claimed" } // someone else has it, it is not queued, or an earlier version is pending
   | { outcome: "extracted" | "failed"; documentId: string }
-  | { outcome: "lost-lease"; documentId: string }; // our claim was superseded; our results were discarded
+  | { outcome: "lost-lease"; documentId: string } // our claim was superseded; our results were discarded
+  | { outcome: "released"; documentId: string; attempts: number }; // aborted on shutdown; row is 'queued' again
 
 /**
  * Do one extraction attempt for one version: claim, parse the PDF, ask the
@@ -34,7 +36,7 @@ export type ProcessOutcome =
  * in Postgres decides whether there is work, and every outcome is written to
  * Postgres before returning.
  */
-export async function processVersion(deps: ProcessDeps, versionId: string): Promise<ProcessOutcome> {
+export async function processVersion(deps: ProcessDeps, versionId: string, signal?: AbortSignal): Promise<ProcessOutcome> {
   const claim = await claimVersion(deps.pool, versionId, deps.leaseSeconds);
   if (!claim) return { outcome: "not-claimed" };
   const documentId = claim.documentId;
@@ -48,13 +50,19 @@ export async function processVersion(deps: ProcessDeps, versionId: string): Prom
   }, (deps.leaseSeconds * 1000) / 3);
 
   try {
-    return { outcome: await attempt(deps, claim), documentId };
+    const outcome = await attempt(deps, claim, signal);
+    if (outcome === "released") return { outcome, documentId, attempts: claim.attempt };
+    return { outcome, documentId };
   } finally {
     clearInterval(renew);
   }
 }
 
-async function attempt(deps: ProcessDeps, claim: ClaimedVersion): Promise<"extracted" | "failed" | "lost-lease"> {
+async function attempt(
+  deps: ProcessDeps,
+  claim: ClaimedVersion,
+  signal: AbortSignal | undefined,
+): Promise<"extracted" | "failed" | "lost-lease" | "released"> {
   await startRun(deps.pool, claim.id, claim.attempt);
   const run: RunOutcome = { model: deps.llm.model, prompt: null, rawResponse: null, error: null };
 
@@ -67,7 +75,10 @@ async function attempt(deps: ProcessDeps, claim: ClaimedVersion): Promise<"extra
     const text = await extractPdfText(claim.pdf);
     if (!(await saveParsedText(deps.pool, claim, text))) return "lost-lease";
 
-    const result = await deps.llm.extract({ documentType: claim.documentType, fields, text });
+    signal?.throwIfAborted();
+    const result = await deps.llm.extract({ documentType: claim.documentType, fields, text }, { signal });
+    // From here on the answer is in hand: write it even if a shutdown starts,
+    // rather than throw away a paid-for result.
     run.model = result.model;
     run.prompt = result.prompt;
     run.rawResponse = result.rawResponse;
@@ -77,6 +88,15 @@ async function attempt(deps: ProcessDeps, claim: ClaimedVersion): Promise<"extra
     await finishRun(deps.pool, claim.id, claim.attempt, run);
     return (await completeExtraction(deps.pool, claim, rows)) ? "extracted" : "lost-lease";
   } catch (error) {
+    if (signal?.aborted) {
+      // Shutting down: not a failure of the document. Give the claim back so
+      // the next worker starts at once instead of waiting for the lease.
+      await finishRun(deps.pool, claim.id, claim.attempt, {
+        ...run,
+        error: "aborted: the worker shut down and returned the version to the queue",
+      }).catch(() => undefined);
+      return (await releaseClaim(deps.pool, claim)) ? "released" : "lost-lease";
+    }
     const message = error instanceof Error ? error.message : String(error);
     if (error instanceof LlmError) {
       run.prompt = error.prompt ?? run.prompt;

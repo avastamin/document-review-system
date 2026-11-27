@@ -14,9 +14,14 @@ export type ExtractionResult = {
   output: ExtractionOutput;
 };
 
+export type ExtractOptions = {
+  // Aborts the call, e.g. when the worker is shutting down.
+  signal?: AbortSignal;
+};
+
 export interface LlmClient {
   readonly model: string;
-  extract(request: ExtractionRequest): Promise<ExtractionResult>;
+  extract(request: ExtractionRequest, options?: ExtractOptions): Promise<ExtractionResult>;
 }
 
 /**

@@ -1,0 +1,10 @@
+{
+  "$schema": "https://turborepo.com/schema.json",
+  "extends": ["//"],
+  "tasks": {
+    "test": {
+      // The SIGTERM test starts the built worker (dist/main.js) as a real process.
+      "dependsOn": ["^build", "build"]
+    }
+  }
+}

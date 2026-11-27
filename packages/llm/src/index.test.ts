@@ -33,6 +33,15 @@ describe("FakeLlmClient", () => {
     expect(Date.now() - started).toBeGreaterThanOrEqual(190);
   });
 
+  it("stops waiting as soon as it is aborted", async () => {
+    const controller = new AbortController();
+    const started = Date.now();
+    const call = new FakeLlmClient({ delayMs: 10_000 }).extract(request, { signal: controller.signal });
+    setTimeout(() => controller.abort(), 50);
+    await expect(call).rejects.toThrow(/aborted/);
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
   it("throws an LlmError carrying the prompt in error mode", async () => {
     const error = await new FakeLlmClient({ failure: "error" }).extract(request).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(LlmError);

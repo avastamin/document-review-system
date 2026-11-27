@@ -15,6 +15,22 @@ export async function heartbeat(db: Queryable, claim: Pick<ClaimedVersion, "id" 
   return result.rowCount === 1;
 }
 
+/**
+ * Give a claim back on graceful shutdown: 'extracting' -> 'queued', lease
+ * cleared. Fenced on the attempt number, which identifies exactly one claim,
+ * so a worker can only release the row it is working on, never one that has
+ * since been requeued and claimed by another worker. Deliberately leaves
+ * expired_leases alone: a clean shutdown is not a crash.
+ */
+export async function releaseClaim(db: Queryable, claim: Pick<ClaimedVersion, "id" | "attempt">): Promise<boolean> {
+  const result = await db.query(
+    `UPDATE document_versions SET status = 'queued', lease_expires_at = NULL, updated_at = now()
+      WHERE id = $1 AND status = 'extracting' AND attempts = $2`,
+    [claim.id, claim.attempt],
+  );
+  return result.rowCount === 1;
+}
+
 export type ExpiredLease = { id: string; documentId: string; attempt: number; status: "queued" | "failed" };
 
 /**

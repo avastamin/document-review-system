@@ -14,6 +14,7 @@ export {
 export { startRun, finishRun, type RunOutcome } from "./runs.js";
 export {
   heartbeat,
+  releaseClaim,
   recoverExpiredLeases,
   retryCurrentVersion,
   nextQueuedVersion,

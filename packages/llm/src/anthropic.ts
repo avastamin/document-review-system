@@ -2,7 +2,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { parseOutput } from "./output.js";
 import { buildPrompt } from "./prompt.js";
 import { answerObjectToFields, outputJsonSchema } from "./schema.js";
-import { LlmError, type ExtractionRequest, type ExtractionResult, type LlmClient } from "./types.js";
+import { LlmError, type ExtractOptions, type ExtractionRequest, type ExtractionResult, type LlmClient } from "./types.js";
 
 export type AnthropicOptions = {
   apiKey: string;
@@ -16,6 +16,7 @@ export type AnthropicOptions = {
 
 function describeError(error: unknown, timeoutMs: number): string {
   // Most specific first: a timeout is a kind of connection error.
+  if (error instanceof Anthropic.APIUserAbortError) return "Anthropic request aborted";
   if (error instanceof Anthropic.APIConnectionTimeoutError) return `Anthropic request timed out after ${timeoutMs} ms`;
   if (error instanceof Anthropic.APIConnectionError) return `could not reach the Anthropic API: ${error.message}`;
   if (error instanceof Anthropic.APIError) return `Anthropic API error ${error.status ?? "?"}: ${error.message}`;
@@ -37,7 +38,7 @@ export class AnthropicLlmClient implements LlmClient {
     this.client = new Anthropic({ apiKey: options.apiKey, timeout: options.timeoutMs, maxRetries: options.maxRetries });
   }
 
-  async extract(request: ExtractionRequest): Promise<ExtractionResult> {
+  async extract(request: ExtractionRequest, options: ExtractOptions = {}): Promise<ExtractionResult> {
     const { system, user } = buildPrompt(request);
     const params = {
       model: this.options.model,
@@ -54,7 +55,7 @@ export class AnthropicLlmClient implements LlmClient {
 
     let response: Anthropic.Message;
     try {
-      response = await this.client.messages.create(params);
+      response = await this.client.messages.create(params, { signal: options.signal });
     } catch (error) {
       throw new LlmError(describeError(error, this.options.timeoutMs), prompt);
     }
