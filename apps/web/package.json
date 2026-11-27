@@ -7,9 +7,11 @@
     "dev": "vite",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "test": "vitest run"
   },
   "dependencies": {
+    "@drs/shared": "workspace:*",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },
