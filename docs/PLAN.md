@@ -37,7 +37,7 @@ The requirements are in `docs/BRIEF.md`. This file is the build plan. Where the 
 | Data access | Drizzle or plain SQL with a migration tool | Exact control over constraints, `UPDATE ... RETURNING`, transactions |
 | Queue | BullMQ | Matches the brief; used only as a wake-up signal |
 | PDF parsing | `pdfjs-dist` or `pdf-parse` | Sample PDFs are one page each; parsed text stored per version |
-| LLM | Anthropic, forced tool call, temperature 0 where supported, zod validation. Model name from env `LLM_MODEL` (suggested default `claude-sonnet-5-5`; verify it works with your key) | Structured output; prompt and raw response stored |
+| LLM | Anthropic structured output (`output_config.format` with a JSON schema), zod validation. Model from env `LLM_MODEL` (default `claude-sonnet-5-5`). No forced tool call and no `temperature`: current models reject both. Schema is one required `{found, value, evidence, reason}` object per field with no nullable types, because the API allows at most 16 union-typed parameters (6 fields × 3 nullable = 18 failed) | Guaranteed-shape output on the current model; prompt and raw response stored |
 | Review model | Append-only `reviews` beside the LLM value | Keeps the original extraction and an audit trail |
 | Carry-over rule | Same normalized value AND old evidence still appears verbatim in the new text | Robust to shifting text and to different quote boundaries |
 | New version during extraction | Accept, queue, run versions of one document in order | Gives carry-over a well-defined baseline |
@@ -98,7 +98,7 @@ The five endpoints from the brief, plus three the UI needs:
 | `documents` | id (text: manifest ids such as `doc-invoice-001`; uploads get generated ids), type, title, `current_version_id` | One row per logical document |
 | `document_versions` | id, document_id, version_no, `UNIQUE(document_id, version_no)`, status, content_hash, pdf (bytea), `parsed_text`, attempts, lease_expires_at, error | Status machine: `queued`, `extracting`, `extracted`, `failed`. Holds that version's own text |
 | `extraction_runs` | id, version_id, attempt, prompt, raw_response, error, started_at, finished_at | One row per attempt, for debugging |
-| `values` | id, version_id, field_key, `UNIQUE(version_id, field_key)`, value (nullable), evidence, evidence_start, evidence_end, gap_reason, carried_from_value_id, previous_value_id | One row per field per version. A gap is a null value with a reason |
+| `values` (table `extracted_values`) | id, version_id, field_key, `UNIQUE(version_id, field_key)`, value (nullable), normalized_value (per-type form, null if unreadable), evidence, evidence_start, evidence_end, gap_reason, gap_detail, carried_from_value_id, previous_value_id | One row per field per version. A gap is a null value with a reason |
 | `reviews` | id, value_id, action (`approve` or `correct`), corrected_value, note, source (`reviewer` or `carried_over`), carried_from_review_id, created_at | Append-only. The latest row is the current review |
 
 The unique key on `values` makes double extraction harmless.
@@ -115,9 +115,9 @@ The unique key on `values` makes double extraction harmless.
 **Worker path**
 
 1. **Claim atomically:** `UPDATE document_versions SET status='extracting', lease_expires_at=now()+<lease>, attempts=attempts+1 WHERE id=$1 AND status='queued' AND NOT EXISTS (SELECT 1 FROM document_versions e WHERE e.document_id = document_versions.document_id AND e.version_no < document_versions.version_no AND e.status IN ('queued','extracting')) RETURNING *`. No row means another worker has it, or an earlier version of the same document is still running, so exit quietly. When a version finishes (`extracted` or `failed`), enqueue the next queued version of that document. The reconciler covers this too.
-2. Heartbeat the lease while working. Keep the LLM request timeout well below the lease so a hung call cannot outlive it.
+2. Heartbeat the lease while working. The LLM call's total budget is 75% of the lease; per-request timeout = budget / (max retries + 1), so a 120 s lease gives 30 s × 3 attempts and a hung call cannot outlive it.
 3. Parse the PDF; save `parsed_text` on the version.
-4. Call the LLM (forced tool call; model from `LLM_MODEL`). Store prompt and raw response in `extraction_runs`.
+4. Call the LLM (structured output; model from `LLM_MODEL`). Store prompt and raw response in `extraction_runs`.
 5. Validate evidence per field. Build the rows.
 6. **One transaction:** upsert the value rows (unique key), set the version to `extracted`, then run carry-over for versions after the first.
 7. On any error: set `failed` with the reason. `POST /documents/:id/retry` sets the version back to `queued` and re-enqueues; on any other status it changes nothing and returns `409`. An impatient second click therefore cannot start a second run.
@@ -135,14 +135,15 @@ The unique key on `values` makes double extraction harmless.
 - Exact substring match on the normalized text. Keep a mapping to original offsets for highlighting.
 - No fuzzy matching, no case folding, no partial credit.
 - Fails: store `value: null`, `gap_reason: 'evidence_not_found_in_text'`; keep the rejected quote in the run log.
-- Other gaps: `not_found` (LLM cannot find it), empty value. No text layer fails the whole version (`no_text_layer`).
+- The value as written must also appear in its own quote (same whitespace normalization); otherwise `value_not_in_evidence`.
+- Other gaps: `not_found` (LLM cannot find it), `not_returned`, `duplicate_field`, `evidence_missing`, `evidence_empty`. No text layer fails the whole version (`no_text_layer`).
 - Put the document inside delimiters in the prompt and say it is data, not instructions.
 
 ## 7. Re-extraction, carry-over, reviews
 
 **Field definitions and value types.** Load the fields per document type from `fixtures/expected-fields.json` (copy it into the shared package or the image); do not hardcode them. The types are `string`, `date`, `money`, `number` and `percent`. Compare values after per-type normalization in `packages/extraction`, so `$4,200.00` equals `4200` and `4,200` for money, dates compare as ISO dates, percents as numbers, strings trimmed with collapsed whitespace. Unit-test each type.
 
-**Carry-over rule:** a new value inherits the review of the same field in the baseline version when its normalized value is equal AND the baseline's evidence quote still appears verbatim in the new version's text. The baseline is the latest earlier version that reached `extracted`.
+**Carry-over rule:** a new value inherits the review of the same field in the baseline version when its normalized value is equal AND the baseline's evidence quote still appears verbatim in the new version's text. The baseline is the latest earlier version that reached `extracted`. When either side has no normalized form (`normalized_value` is null for a value its type cannot read), compare the whitespace-collapsed raw values instead, so such a value can still be unchanged.
 
 | Case | Result |
 | --- | --- |
@@ -189,7 +190,7 @@ Work one milestone at a time. Stop at the end of each one for review and a commi
 **M2. Real extraction**
 
 - [ ] PDF text parsing; `parsed_text` per version
-- [ ] Anthropic client with forced tool call and zod validation
+- [ ] Anthropic client with structured output and zod validation
 - [ ] Evidence validator with normalization and offsets; gaps with reasons
 - [ ] Prompt and raw response stored; run all four sample documents and read the output
 
@@ -268,7 +269,7 @@ Never cut: failure drills, evidence validation, carry-over, the README, the vide
 
 Risks:
 
-- **LLM nondeterminism breaking the v2 acceptance test.** Temperature 0, a forced schema, a carry-over rule that ignores quote boundaries, and several real runs.
+- **LLM nondeterminism breaking the v2 acceptance test.** A forced output schema (no temperature: current models reject it), a carry-over rule that ignores quote boundaries, and several real runs.
 - **Compose startup ordering.** Healthchecks and a one-shot migrate service.
 - **Running out of time.** Follow the slack rule; submit early.
 - **Not being able to explain your own code.** Read every change; rehearse before the video.

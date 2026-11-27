@@ -9,7 +9,9 @@ import { enqueueQueuedVersions } from "./sweep.js";
 
 const config = loadConfig();
 const pool = createPool(config.DATABASE_URL);
-const llm = createLlmClient();
+// An LLM call, retries included, must finish well inside the lease, so a hung
+// request can never outlive the claim (heartbeats arrive in M3).
+const llm = createLlmClient(process.env, { maxDurationMs: config.LEASE_SECONDS * 1000 * 0.75 });
 const fieldDefinitions = await loadFieldDefinitions();
 const redis = redisOptionsFromUrl(config.REDIS_URL);
 

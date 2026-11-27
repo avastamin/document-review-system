@@ -60,9 +60,19 @@ services:
   worker:
     build: { context: ., target: app }
     command: ["node", "apps/worker/dist/main.js"]
-    environment: *app-env
-    # LLM settings (provider, model, key) come from .env if it exists. A
-    # missing .env must not stop the stack from starting.
+    environment:
+      <<: *app-env
+      # The real Anthropic client is the default. LLM_PROVIDER=fake is opt-in,
+      # for tests and failure drills. Each value can be overridden from .env.
+      LLM_PROVIDER: ${LLM_PROVIDER:-anthropic}
+      LLM_MODEL: ${LLM_MODEL:-claude-sonnet-5-5}
+      LLM_EFFORT: ${LLM_EFFORT:-medium}
+      # Used only when LLM_PROVIDER=fake. The delay gives drills time to kill
+      # things mid-extraction; FAKE_LLM_FAILURE is none | error | malformed.
+      FAKE_LLM_DELAY_MS: ${FAKE_LLM_DELAY_MS:-10000}
+      FAKE_LLM_FAILURE: ${FAKE_LLM_FAILURE:-none}
+    # ANTHROPIC_API_KEY comes from .env. A missing .env or key does not stop
+    # the stack: documents fail with a clear reason and can be retried.
     env_file:
       - path: .env
         required: false

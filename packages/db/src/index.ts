@@ -6,6 +6,7 @@ export {
   claimVersion,
   completeExtraction,
   failExtraction,
+  saveParsedText,
   listQueuedVersions,
   type ClaimedVersion,
   type QueuedVersion,

@@ -9,6 +9,7 @@ export type ClaimedVersion = {
   versionNo: number;
   // The attempt number this claim holds. Every later write must present it.
   attempt: number;
+  pdf: Buffer;
 };
 
 /**
@@ -37,10 +38,28 @@ export async function claimVersion(db: Queryable, versionId: string, leaseSecond
                  AND e.version_no < v.version_no
                  AND e.status IN ('queued', 'extracting'))
     RETURNING v.id, v.document_id AS "documentId", d.type AS "documentType",
-              v.version_no AS "versionNo", v.attempts AS "attempt"`,
+              v.version_no AS "versionNo", v.attempts AS "attempt", v.pdf`,
     [versionId, leaseSeconds],
   );
   return result.rows[0] ?? null;
+}
+
+/**
+ * Store this version's parsed text as soon as it is known, under the same
+ * fence as every other write. Saved before the LLM call so a failed run still
+ * shows what text it worked from. Returns false if the claim was superseded.
+ */
+export async function saveParsedText(
+  db: Queryable,
+  claim: Pick<ClaimedVersion, "id" | "attempt">,
+  parsedText: string,
+): Promise<boolean> {
+  const result = await db.query(
+    `UPDATE document_versions SET parsed_text = $3, updated_at = now()
+      WHERE id = $1 AND status = 'extracting' AND attempts = $2`,
+    [claim.id, claim.attempt, parsedText],
+  );
+  return result.rowCount === 1;
 }
 
 /**
@@ -67,15 +86,19 @@ export async function completeExtraction(
       return false;
     }
     await client.query(
-      `INSERT INTO extracted_values (version_id, field_key, field_type, value, evidence, gap_reason, gap_detail)
-       SELECT $1, * FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[])
+      `INSERT INTO extracted_values
+         (version_id, field_key, field_type, value, normalized_value, evidence, evidence_start, evidence_end, gap_reason, gap_detail)
+       SELECT $1, * FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::int[], $8::int[], $9::text[], $10::text[])
        ON CONFLICT (version_id, field_key) DO NOTHING`,
       [
         claim.id,
         rows.map((r) => r.fieldKey),
         rows.map((r) => r.fieldType),
         rows.map((r) => r.value),
+        rows.map((r) => r.normalizedValue),
         rows.map((r) => r.evidence),
+        rows.map((r) => r.evidenceStart),
+        rows.map((r) => r.evidenceEnd),
         rows.map((r) => r.gapReason),
         rows.map((r) => r.gapDetail),
       ],

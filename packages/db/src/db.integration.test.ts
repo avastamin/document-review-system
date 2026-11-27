@@ -8,6 +8,7 @@ import {
   failExtraction,
   listQueuedVersions,
   runMigrations,
+  saveParsedText,
   seedFixtures,
   sha256,
 } from "./index.js";
@@ -41,8 +42,28 @@ async function addVersion(documentId: string, versionNo: number): Promise<string
   return r.rows[0]!.id;
 }
 const rows: ValueRow[] = [
-  { fieldKey: "invoice_number", fieldType: "string", value: "INV-1", evidence: "Invoice INV-1", gapReason: null, gapDetail: null },
-  { fieldKey: "due_date", fieldType: "date", value: null, evidence: null, gapReason: "not_found", gapDetail: "absent" },
+  {
+    fieldKey: "invoice_number",
+    fieldType: "string",
+    value: "INV-1",
+    normalizedValue: "INV-1",
+    evidence: "Invoice INV-1",
+    evidenceStart: 0,
+    evidenceEnd: 13,
+    gapReason: null,
+    gapDetail: null,
+  },
+  {
+    fieldKey: "due_date",
+    fieldType: "date",
+    value: null,
+    normalizedValue: null,
+    evidence: null,
+    evidenceStart: null,
+    evidenceEnd: null,
+    gapReason: "not_found",
+    gapDetail: "absent",
+  },
 ];
 
 describe("migrations and seed", () => {
@@ -88,10 +109,12 @@ describe("completeExtraction", () => {
     expect(await completeExtraction(pool, claim, rows)).toBe(true);
     const status = await pool.query(`SELECT status, lease_expires_at FROM document_versions WHERE id = $1`, [versionId]);
     expect(status.rows[0]).toEqual({ status: "extracted", lease_expires_at: null });
-    const values = await pool.query(`SELECT field_key, value, gap_reason FROM extracted_values ORDER BY field_key`);
+    const values = await pool.query(
+      `SELECT field_key, value, normalized_value, evidence_start, evidence_end, gap_reason FROM extracted_values ORDER BY field_key`,
+    );
     expect(values.rows).toEqual([
-      { field_key: "due_date", value: null, gap_reason: "not_found" },
-      { field_key: "invoice_number", value: "INV-1", gap_reason: null },
+      { field_key: "due_date", value: null, normalized_value: null, evidence_start: null, evidence_end: null, gap_reason: "not_found" },
+      { field_key: "invoice_number", value: "INV-1", normalized_value: "INV-1", evidence_start: 0, evidence_end: 13, gap_reason: null },
     ]);
     expect(await listQueuedVersions(pool)).toEqual([]);
   });
@@ -104,6 +127,7 @@ describe("completeExtraction", () => {
     const fresh = (await claimVersion(pool, versionId, 60))!;
     expect(fresh.attempt).toBe(2);
 
+    expect(await saveParsedText(pool, stale, "stale text")).toBe(false);
     expect(await completeExtraction(pool, stale, rows)).toBe(false);
     expect(await failExtraction(pool, stale, "late")).toBe(false);
     const count = await pool.query(`SELECT count(*)::int AS n FROM extracted_values`);

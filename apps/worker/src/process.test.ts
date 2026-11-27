@@ -1,18 +1,22 @@
+import { readFile } from "node:fs/promises";
+import path from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type pg from "pg";
 import { createDocument, sha256 } from "@drs/db";
 import { createTestDatabase } from "@drs/db/testing";
-import { FakeLlmClient } from "@drs/llm";
-import { loadFieldDefinitions } from "@drs/shared/node";
-import type { FieldDefinitions } from "@drs/shared";
+import { FakeLlmClient, type ExtractionRequest } from "@drs/llm";
+import { fixturesDir, loadFieldDefinitions } from "@drs/shared/node";
+import type { ExtractionOutput, FieldDefinitions } from "@drs/shared";
 import { processVersion } from "./process.js";
 
 let pool: pg.Pool;
 let fieldDefinitions: FieldDefinitions;
+let invoicePdf: Buffer;
 
 beforeAll(async () => {
   pool = await createTestDatabase("drs_test_worker");
   fieldDefinitions = await loadFieldDefinitions();
+  invoicePdf = await readFile(path.join(fixturesDir(), "documents/invoice-001.pdf"));
 });
 afterAll(async () => {
   await pool?.end();
@@ -21,31 +25,44 @@ beforeEach(async () => {
   await pool.query(`TRUNCATE reviews, extracted_values, extraction_runs, document_versions, documents RESTART IDENTITY CASCADE`);
 });
 
-async function queuedInvoice(): Promise<string> {
-  const pdf = Buffer.from("%PDF-1.4");
+async function queuedInvoice(pdf: Buffer = invoicePdf): Promise<string> {
   const created = await createDocument(pool, { id: "doc-x", type: "invoice", title: "x", pdf, contentHash: sha256(pdf) });
   return created!.versionId;
 }
 
-describe("processVersion", () => {
-  it("writes one row per expected field and marks the version extracted", async () => {
-    const versionId = await queuedInvoice();
-    const llm = new FakeLlmClient({
-      respond: (req) => ({
-        fields: req.fields.map((f) =>
-          f.field === "invoice_number"
-            ? { field: f.field, value: "INV-9", evidence: "Invoice INV-9", reason: null }
-            : { field: f.field, value: null, evidence: null, reason: "absent" },
-        ),
-      }),
-    });
-    expect(await processVersion({ pool, llm, fieldDefinitions, leaseSeconds: 60 }, versionId)).toBe("extracted");
+// A canned model: one real quote, one hallucinated quote, the rest not found.
+function respond(req: ExtractionRequest): ExtractionOutput {
+  return {
+    fields: req.fields.map((f) => {
+      if (f.field === "total_amount") return { field: f.field, value: "$5,230.29", evidence: "Total Due: $5,230.29", reason: null };
+      if (f.field === "invoice_number") return { field: f.field, value: "INV-9", evidence: "Invoice Number: INV-9", reason: null };
+      return { field: f.field, value: null, evidence: null, reason: "absent" };
+    }),
+  };
+}
 
-    const values = await pool.query(`SELECT field_key, value FROM extracted_values WHERE value IS NOT NULL`);
-    expect(values.rows).toEqual([{ field_key: "invoice_number", value: "INV-9" }]);
-    const count = await pool.query(`SELECT count(*)::int AS n FROM extracted_values`);
-    expect(count.rows[0].n).toBe(fieldDefinitions.invoice!.length);
-    const run = await pool.query(`SELECT model, prompt, raw_response, finished_at FROM extraction_runs`);
+describe("processVersion", () => {
+  it("parses the PDF, validates evidence against its text, and writes one row per field", async () => {
+    const versionId = await queuedInvoice();
+    const deps = { pool, llm: new FakeLlmClient({ respond }), fieldDefinitions, leaseSeconds: 60 };
+    expect(await processVersion(deps, versionId)).toBe("extracted");
+
+    const version = await pool.query(`SELECT parsed_text FROM document_versions WHERE id = $1`, [versionId]);
+    const text: string = version.rows[0].parsed_text;
+    expect(text).toContain("Total Due: $5,230.29");
+
+    const values = await pool.query(
+      `SELECT field_key, value, normalized_value, evidence_start, evidence_end, gap_reason FROM extracted_values ORDER BY field_key`,
+    );
+    expect(values.rows).toHaveLength(fieldDefinitions.invoice!.length);
+    const byKey = Object.fromEntries(values.rows.map((r) => [r.field_key, r]));
+    expect(byKey.total_amount).toMatchObject({ value: "$5,230.29", normalized_value: "5230.29", gap_reason: null });
+    expect(text.slice(byKey.total_amount.evidence_start, byKey.total_amount.evidence_end)).toBe("Total Due: $5,230.29");
+    // The quote "Invoice Number: INV-9" is not in the PDF, so the value is dropped.
+    expect(byKey.invoice_number).toMatchObject({ value: null, gap_reason: "evidence_not_found_in_text" });
+    expect(byKey.due_date).toMatchObject({ value: null, gap_reason: "not_found" });
+
+    const run = await pool.query(`SELECT prompt, raw_response FROM extraction_runs`);
     expect(run.rows[0].prompt).toContain("<document>");
     expect(run.rows[0].raw_response).toContain("INV-9");
   });
@@ -59,13 +76,23 @@ describe("processVersion", () => {
     expect(count.rows[0].n).toBe(fieldDefinitions.invoice!.length);
   });
 
-  it("turns an LLM error into a failed version with a reason, keeping the prompt", async () => {
+  it("fails a version whose PDF cannot be read, with the reason", async () => {
+    const versionId = await queuedInvoice(Buffer.from("%PDF-1.4 truncated garbage"));
+    const deps = { pool, llm: new FakeLlmClient(), fieldDefinitions, leaseSeconds: 60 };
+    expect(await processVersion(deps, versionId)).toBe("failed");
+    const v = await pool.query(`SELECT status, error FROM document_versions`);
+    expect(v.rows[0].status).toBe("failed");
+    expect(v.rows[0].error).toMatch(/could not read PDF/);
+  });
+
+  it("turns an LLM error into a failed version with a reason, keeping the prompt and parsed text", async () => {
     const versionId = await queuedInvoice();
     const deps = { pool, llm: new FakeLlmClient({ failure: "error" }), fieldDefinitions, leaseSeconds: 60 };
     expect(await processVersion(deps, versionId)).toBe("failed");
-    const v = await pool.query(`SELECT status, error, lease_expires_at FROM document_versions`);
+    const v = await pool.query(`SELECT status, error, lease_expires_at, parsed_text FROM document_versions`);
     expect(v.rows[0]).toMatchObject({ status: "failed", lease_expires_at: null });
     expect(v.rows[0].error).toMatch(/fake LLM failure/);
+    expect(v.rows[0].parsed_text).toContain("INV-2025-0847");
     const run = await pool.query(`SELECT prompt, error FROM extraction_runs`);
     expect(run.rows[0].prompt).toContain("<document>");
     expect(await pool.query(`SELECT 1 FROM extracted_values`)).toHaveProperty("rowCount", 0);

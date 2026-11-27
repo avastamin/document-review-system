@@ -80,5 +80,8 @@ export const GAP_REASONS = [
   "not_returned", // the model's response omitted the field entirely
   "duplicate_field", // the model returned the field more than once
   "evidence_missing", // a value came back without a supporting quote
+  "evidence_empty", // the quote was only whitespace
+  "evidence_not_found_in_text", // the quote is not in this version's text: likely hallucinated
+  "value_not_in_evidence", // the quote is real but does not contain the value
 ] as const;
 export type GapReason = (typeof GAP_REASONS)[number];

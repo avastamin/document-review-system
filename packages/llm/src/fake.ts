@@ -32,7 +32,7 @@ export class FakeLlmClient implements LlmClient {
   constructor(private readonly options: FakeLlmOptions = {}) {}
 
   async extract(request: ExtractionRequest): Promise<ExtractionResult> {
-    const prompt = buildPrompt(request);
+    const prompt = JSON.stringify(buildPrompt(request), null, 2);
     const delayMs = this.options.delayMs ?? 0;
     if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
 

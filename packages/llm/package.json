@@ -16,6 +16,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "1.14.0",
     "@drs/shared": "workspace:*",
     "zod": "4.6.7"
   }
