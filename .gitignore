@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.example
+node_modules
+dist
+.turbo
+coverage
+.DS_Store
+docs/BRIEF.md
