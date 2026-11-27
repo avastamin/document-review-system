@@ -86,6 +86,12 @@ describe("POST /documents", () => {
     expect(res.json().error).toMatch(message);
   });
 
+  it("rejects a request that is not multipart with 400", async () => {
+    const res = await app.inject({ method: "POST", url: "/documents", payload: { type: "invoice" } });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error).toMatch(/multipart/);
+  });
+
   it("rejects a file over the size limit with 413", async () => {
     const big = Buffer.concat([pdf, Buffer.alloc(2048)]);
     const res = await app.inject({
@@ -306,6 +312,15 @@ describe("POST /values/:id/review", () => {
     expect((await review(first.id, { action: "delete" })).statusCode).toBe(400);
     expect((await review("999999", { action: "approve" })).statusCode).toBe(404);
     expect((await review("abc", { action: "approve" })).statusCode).toBe(404);
+    // A body that is not JSON at all: a 400 with our error shape, not a crash.
+    const garbled = await app.inject({
+      method: "POST",
+      url: `/values/${first.id}/review`,
+      headers: { "content-type": "application/json" },
+      payload: "{not json",
+    });
+    expect(garbled.statusCode).toBe(400);
+    expect(Object.keys(garbled.json())).toEqual(["error"]);
   });
 
   it("works on a value of an older version and does not change the current version's progress", async () => {

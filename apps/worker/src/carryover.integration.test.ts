@@ -7,9 +7,12 @@ import type pg from "pg";
 import {
   addReview,
   applyCarryOver,
+  claimVersion,
+  completeExtraction,
   createDocument,
   createVersion,
   getDocumentDetail,
+  nextQueuedVersion,
   sha256,
   withTransaction,
 } from "@drs/db";
@@ -198,5 +201,28 @@ describe("carry-over through the extraction transaction", () => {
       carriedOver: 3,
       total: 5,
     });
+  });
+
+  it("a version uploaded during extraction waits its turn, then runs against the right baseline", async () => {
+    const v1 = (await createDocument(pool, { id: "doc-inv", type: "invoice", title: "inv", pdf: v1Pdf, contentHash: sha256(v1Pdf) }))!;
+    const claim = (await claimVersion(pool, v1.versionId, 60))!; // v1 is now 'extracting'
+
+    // v2 arrives mid-extraction: accepted, queued, and made current at once.
+    const v2 = (await createVersion(pool, "doc-inv", { pdf: v2Pdf, contentHash: sha256(v2Pdf) }))!;
+    expect(v2.versionNo).toBe(2);
+    expect((await getDocumentDetail(pool, "doc-inv"))!.currentVersion).toBe(2);
+    // A worker picking up v2's job now must not start it.
+    expect((await processVersion(deps(), v2.versionId)).outcome).toBe("not-claimed");
+    expect(await nextQueuedVersion(pool, "doc-inv")).toEqual({ id: v2.versionId, attempts: 0 });
+
+    // v1 finishes (here with no values, as a fake run), then v2 can run.
+    expect(await completeExtraction(pool, claim, [])).toBe(true);
+    expect((await processVersion(deps(), v2.versionId)).outcome).toBe("extracted");
+    expect(await nextQueuedVersion(pool, "doc-inv")).toBeNull();
+    const detail = (await getDocumentDetail(pool, "doc-inv"))!;
+    expect(detail.versions.map((v) => [v.number, v.status])).toEqual([
+      [1, "extracted"],
+      [2, "extracted"],
+    ]);
   });
 });
