@@ -3,7 +3,7 @@ import { parseOutput } from "./output.js";
 import { buildPrompt } from "./prompt.js";
 import { LlmError, type ExtractionRequest, type ExtractionResult, type LlmClient } from "./types.js";
 
-export const FAKE_FAILURES = ["none", "error", "malformed"] as const;
+export const FAKE_FAILURES = ["none", "error", "malformed", "hallucinate"] as const;
 export type FakeFailure = (typeof FAKE_FAILURES)[number];
 
 export type FakeLlmOptions = {
@@ -13,6 +13,22 @@ export type FakeLlmOptions = {
   // Tests supply canned answers. Default: report every field as not found.
   respond?: (request: ExtractionRequest) => ExtractionOutput;
 };
+
+/**
+ * For the hallucination drill: the first field pairs a real line of the
+ * document with a value that is not in it; every other field quotes text
+ * that does not exist. All of them must end up as gaps.
+ */
+function hallucinate(request: ExtractionRequest): ExtractionOutput {
+  const realLine = request.text.split("\n").find((l) => l.trim() !== "") ?? "";
+  return {
+    fields: request.fields.map((f, i) =>
+      i === 0
+        ? { field: f.field, value: "NOT-IN-THIS-QUOTE", evidence: realLine, reason: null }
+        : { field: f.field, value: "invented", evidence: `This sentence about ${f.field} is not in the document.`, reason: null },
+    ),
+  };
+}
 
 function reportNothing(request: ExtractionRequest): ExtractionOutput {
   return {
@@ -44,8 +60,10 @@ export class FakeLlmClient implements LlmClient {
         // Goes through the same validation as a real response would.
         return { model: this.model, prompt, rawResponse, output: parseOutput(JSON.parse(rawResponse), prompt, rawResponse) };
       }
-      case "none": {
-        const output = (this.options.respond ?? reportNothing)(request);
+      case "none":
+      case "hallucinate": {
+        const respond = this.options.failure === "hallucinate" ? hallucinate : (this.options.respond ?? reportNothing);
+        const output = respond(request);
         const rawResponse = JSON.stringify(output);
         return { model: this.model, prompt, rawResponse, output: parseOutput(JSON.parse(rawResponse), prompt, rawResponse) };
       }

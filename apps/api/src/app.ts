@@ -3,7 +3,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import multipart from "@fastify/multipart";
 import type pg from "pg";
 import { z } from "zod";
-import { createDocument, sha256 } from "@drs/db";
+import { createDocument, retryCurrentVersion, sha256 } from "@drs/db";
 import type { FieldDefinitions } from "@drs/shared";
 import type { Enqueue } from "./queue.js";
 
@@ -75,9 +75,9 @@ export function buildApp(deps: AppDeps): FastifyInstance {
 
     // After commit, so a worker can never pick up a job for an uncommitted row.
     // A failure here is logged, not returned: the row is safely 'queued' in
-    // Postgres and will be enqueued by the worker's sweep.
+    // Postgres and will be enqueued by the worker's reconciler.
     await deps.enqueue(created.versionId, created.attempts).catch((error: unknown) => {
-      request.log.warn({ err: error, versionId: created.versionId }, "enqueue failed; left for the sweep");
+      request.log.warn({ err: error, versionId: created.versionId }, "enqueue failed; left for the reconciler");
     });
 
     return reply
@@ -89,6 +89,21 @@ export function buildApp(deps: AppDeps): FastifyInstance {
         versionNo: created.versionNo,
         status: "queued",
       });
+  });
+
+  // Retry a failed extraction. Only the document's current version, and only
+  // when it is 'failed'; anything else is a 409 and changes nothing, so a
+  // second click cannot start a second run.
+  app.post<{ Params: { id: string } }>("/documents/:id/retry", async (request, reply) => {
+    const result = await retryCurrentVersion(deps.pool, request.params.id);
+    if (result.kind === "not-found") return reply.code(404).send({ error: "document not found" });
+    if (result.kind === "conflict") {
+      return reply.code(409).send({ error: `only a failed version can be retried; current version is '${result.status}'` });
+    }
+    await deps.enqueue(result.versionId, result.attempts).catch((error: unknown) => {
+      request.log.warn({ err: error, versionId: result.versionId }, "enqueue failed; left for the reconciler");
+    });
+    return reply.code(202).send({ documentId: request.params.id, versionId: result.versionId, status: "queued" });
   });
 
   return app;

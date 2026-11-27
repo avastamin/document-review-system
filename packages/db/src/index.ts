@@ -12,3 +12,11 @@ export {
   type QueuedVersion,
 } from "./versions.js";
 export { startRun, finishRun, type RunOutcome } from "./runs.js";
+export {
+  heartbeat,
+  recoverExpiredLeases,
+  retryCurrentVersion,
+  nextQueuedVersion,
+  type ExpiredLease,
+  type RetryResult,
+} from "./recovery.js";

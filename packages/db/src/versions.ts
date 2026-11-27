@@ -122,12 +122,18 @@ export async function failExtraction(
   return result.rowCount === 1;
 }
 
-export type QueuedVersion = { id: string; attempts: number };
+export type QueuedVersion = {
+  id: string;
+  attempts: number;
+  // How long the row has been waiting in 'queued', in milliseconds.
+  queuedForMs: number;
+};
 
 /** Every queued version, oldest first per document. Used to (re)fill the queue. */
 export async function listQueuedVersions(db: Queryable): Promise<QueuedVersion[]> {
   const result = await db.query<QueuedVersion>(
-    `SELECT id, attempts FROM document_versions
+    `SELECT id, attempts, (extract(epoch FROM now() - updated_at) * 1000)::float8 AS "queuedForMs"
+       FROM document_versions
       WHERE status = 'queued'
       ORDER BY document_id, version_no`,
   );

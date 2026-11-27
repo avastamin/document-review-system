@@ -46,6 +46,20 @@ describe("FakeLlmClient", () => {
   });
 });
 
+describe("FakeLlmClient hallucinate mode", () => {
+  it("returns quotes that are not in the text, or values not in their quote", async () => {
+    const result = await new FakeLlmClient({ failure: "hallucinate" }).extract({
+      ...request,
+      fields: [
+        { field: "a", type: "string" },
+        { field: "b", type: "string" },
+      ],
+    });
+    expect(result.output.fields[0]).toMatchObject({ value: "NOT-IN-THIS-QUOTE", evidence: request.text });
+    expect(result.output.fields[1]?.evidence).toContain("is not in the document");
+  });
+});
+
 describe("buildPrompt", () => {
   it("keeps instructions in the system prompt and fences the document as data", () => {
     const { system, user } = buildPrompt(request);

@@ -5,7 +5,12 @@ import pg from "pg";
 export type Queryable = Pick<pg.Pool, "query"> | Pick<pg.PoolClient, "query">;
 
 export function createPool(connectionString: string): pg.Pool {
-  return new pg.Pool({ connectionString, max: 10 });
+  const pool = new pg.Pool({ connectionString, max: 10 });
+  // An idle client losing its connection (Postgres restarting) emits 'error'
+  // on the pool; unhandled, that would crash the process. Queries in flight
+  // still reject normally, and the pool reconnects on the next query.
+  pool.on("error", (error) => console.error("postgres pool error:", error.message));
+  return pool;
 }
 
 /** Run fn inside BEGIN/COMMIT on one client; roll back if it throws. */

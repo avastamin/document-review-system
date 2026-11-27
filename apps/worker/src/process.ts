@@ -4,8 +4,10 @@ import {
   completeExtraction,
   failExtraction,
   finishRun,
+  heartbeat,
   saveParsedText,
   startRun,
+  type ClaimedVersion,
   type RunOutcome,
 } from "@drs/db";
 import { buildValueRows } from "@drs/extraction";
@@ -21,10 +23,9 @@ export type ProcessDeps = {
 };
 
 export type ProcessOutcome =
-  | "not-claimed" // someone else has it, it is not queued, or an earlier version is pending
-  | "extracted"
-  | "failed"
-  | "lost-lease"; // our claim was superseded; our results were discarded
+  | { outcome: "not-claimed" } // someone else has it, it is not queued, or an earlier version is pending
+  | { outcome: "extracted" | "failed"; documentId: string }
+  | { outcome: "lost-lease"; documentId: string }; // our claim was superseded; our results were discarded
 
 /**
  * Do one extraction attempt for one version: claim, parse the PDF, ask the
@@ -35,8 +36,25 @@ export type ProcessOutcome =
  */
 export async function processVersion(deps: ProcessDeps, versionId: string): Promise<ProcessOutcome> {
   const claim = await claimVersion(deps.pool, versionId, deps.leaseSeconds);
-  if (!claim) return "not-claimed";
+  if (!claim) return { outcome: "not-claimed" };
+  const documentId = claim.documentId;
 
+  // Keep the lease alive while we work. If this worker dies, renewals stop and
+  // the reconciler requeues the version once the lease runs out.
+  const renew = setInterval(() => {
+    heartbeat(deps.pool, claim, deps.leaseSeconds).catch((error: unknown) => {
+      console.error(`version ${claim.id}: heartbeat failed:`, error instanceof Error ? error.message : error);
+    });
+  }, (deps.leaseSeconds * 1000) / 3);
+
+  try {
+    return { outcome: await attempt(deps, claim), documentId };
+  } finally {
+    clearInterval(renew);
+  }
+}
+
+async function attempt(deps: ProcessDeps, claim: ClaimedVersion): Promise<"extracted" | "failed" | "lost-lease"> {
   await startRun(deps.pool, claim.id, claim.attempt);
   const run: RunOutcome = { model: deps.llm.model, prompt: null, rawResponse: null, error: null };
 
@@ -66,9 +84,9 @@ export async function processVersion(deps: ProcessDeps, versionId: string): Prom
     }
     // The run log is best effort; the version status below is what matters.
     await finishRun(deps.pool, claim.id, claim.attempt, { ...run, error: message }).catch(() => undefined);
-    // If this write itself fails (say Postgres is down), the error propagates
-    // and the version stays 'extracting' until its lease expires; recovery of
-    // expired leases is the reconciler's job (M3).
+    // If this write itself fails (say Postgres is down), the error propagates,
+    // heartbeats stop, and the reconciler requeues the version once its lease
+    // expires.
     return (await failExtraction(deps.pool, claim, message)) ? "failed" : "lost-lease";
   }
 }

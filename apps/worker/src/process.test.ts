@@ -45,7 +45,7 @@ describe("processVersion", () => {
   it("parses the PDF, validates evidence against its text, and writes one row per field", async () => {
     const versionId = await queuedInvoice();
     const deps = { pool, llm: new FakeLlmClient({ respond }), fieldDefinitions, leaseSeconds: 60 };
-    expect(await processVersion(deps, versionId)).toBe("extracted");
+    expect((await processVersion(deps, versionId)).outcome).toBe("extracted");
 
     const version = await pool.query(`SELECT parsed_text FROM document_versions WHERE id = $1`, [versionId]);
     const text: string = version.rows[0].parsed_text;
@@ -67,11 +67,11 @@ describe("processVersion", () => {
     expect(run.rows[0].raw_response).toContain("INV-9");
   });
 
-  it("a second job for the same version does nothing", async () => {
+  it("of eight concurrent jobs for one version, exactly one does the work", async () => {
     const versionId = await queuedInvoice();
     const deps = { pool, llm: new FakeLlmClient(), fieldDefinitions, leaseSeconds: 60 };
-    const outcomes = await Promise.all([processVersion(deps, versionId), processVersion(deps, versionId)]);
-    expect(outcomes.sort()).toEqual(["extracted", "not-claimed"]);
+    const outcomes = await Promise.all(Array.from({ length: 8 }, () => processVersion(deps, versionId)));
+    expect(outcomes.map((o) => o.outcome).sort()).toEqual(["extracted", ...Array(7).fill("not-claimed")]);
     const count = await pool.query(`SELECT count(*)::int AS n FROM extracted_values`);
     expect(count.rows[0].n).toBe(fieldDefinitions.invoice!.length);
   });
@@ -79,7 +79,7 @@ describe("processVersion", () => {
   it("fails a version whose PDF cannot be read, with the reason", async () => {
     const versionId = await queuedInvoice(Buffer.from("%PDF-1.4 truncated garbage"));
     const deps = { pool, llm: new FakeLlmClient(), fieldDefinitions, leaseSeconds: 60 };
-    expect(await processVersion(deps, versionId)).toBe("failed");
+    expect((await processVersion(deps, versionId)).outcome).toBe("failed");
     const v = await pool.query(`SELECT status, error FROM document_versions`);
     expect(v.rows[0].status).toBe("failed");
     expect(v.rows[0].error).toMatch(/could not read PDF/);
@@ -88,7 +88,7 @@ describe("processVersion", () => {
   it("turns an LLM error into a failed version with a reason, keeping the prompt and parsed text", async () => {
     const versionId = await queuedInvoice();
     const deps = { pool, llm: new FakeLlmClient({ failure: "error" }), fieldDefinitions, leaseSeconds: 60 };
-    expect(await processVersion(deps, versionId)).toBe("failed");
+    expect((await processVersion(deps, versionId)).outcome).toBe("failed");
     const v = await pool.query(`SELECT status, error, lease_expires_at, parsed_text FROM document_versions`);
     expect(v.rows[0]).toMatchObject({ status: "failed", lease_expires_at: null });
     expect(v.rows[0].error).toMatch(/fake LLM failure/);
@@ -101,7 +101,7 @@ describe("processVersion", () => {
   it("records malformed LLM output as a failure with the raw response", async () => {
     const versionId = await queuedInvoice();
     const deps = { pool, llm: new FakeLlmClient({ failure: "malformed" }), fieldDefinitions, leaseSeconds: 60 };
-    expect(await processVersion(deps, versionId)).toBe("failed");
+    expect((await processVersion(deps, versionId)).outcome).toBe("failed");
     const run = await pool.query(`SELECT raw_response, error FROM extraction_runs`);
     expect(run.rows[0].raw_response).toContain("not-an-array");
     expect(run.rows[0].error).toMatch(/failed validation/);

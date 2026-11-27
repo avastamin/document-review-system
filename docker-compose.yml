@@ -27,6 +27,10 @@ services:
 
   redis:
     image: redis:7-alpine
+    ports:
+      # Published for integration tests on the host (they use their own
+      # database index, never the stack's).
+      - "${REDIS_HOST_PORT:-56379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 2s
@@ -68,9 +72,13 @@ services:
       LLM_MODEL: ${LLM_MODEL:-claude-sonnet-5-5}
       LLM_EFFORT: ${LLM_EFFORT:-medium}
       # Used only when LLM_PROVIDER=fake. The delay gives drills time to kill
-      # things mid-extraction; FAKE_LLM_FAILURE is none | error | malformed.
+      # things mid-extraction; FAKE_LLM_FAILURE is none | error | malformed | hallucinate.
       FAKE_LLM_DELAY_MS: ${FAKE_LLM_DELAY_MS:-10000}
       FAKE_LLM_FAILURE: ${FAKE_LLM_FAILURE:-none}
+      # Recovery tuning; drills shorten these from the command line.
+      LEASE_SECONDS: ${LEASE_SECONDS:-90}
+      RECONCILE_INTERVAL_SECONDS: ${RECONCILE_INTERVAL_SECONDS:-30}
+      MAX_EXPIRED_LEASES: ${MAX_EXPIRED_LEASES:-3}
     # ANTHROPIC_API_KEY comes from .env. A missing .env or key does not stop
     # the stack: documents fail with a clear reason and can be retried.
     env_file:

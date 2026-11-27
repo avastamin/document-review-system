@@ -6,7 +6,9 @@ import { LlmError } from "./types.js";
 export function parseOutput(raw: unknown, prompt: string, rawResponse: string): ExtractionOutput {
   const result = extractionOutputSchema.safeParse(raw);
   if (!result.success) {
-    throw new LlmError(`LLM output failed validation: ${result.error.message}`, prompt, rawResponse);
+    // One readable line for the version's error column, e.g. "fields: Invalid input: expected array".
+    const issues = result.error.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`).join("; ");
+    throw new LlmError(`LLM output failed validation: ${issues}`, prompt, rawResponse);
   }
   return result.data;
 }

@@ -97,3 +97,57 @@ describe("POST /documents", () => {
     expect(res.statusCode).toBe(413);
   });
 });
+
+describe("POST /documents/:id/retry", () => {
+  async function failedDocument(): Promise<{ documentId: string; versionId: string }> {
+    const res = await app.inject({
+      method: "POST",
+      url: "/documents",
+      ...multipart([
+        { name: "type", value: "invoice" },
+        { name: "file", value: pdf, filename: "r.pdf" },
+      ]),
+    });
+    const { documentId, versionId } = res.json();
+    await pool.query(`UPDATE document_versions SET status = 'failed', error = 'LLM down', attempts = 1 WHERE id = $1`, [versionId]);
+    return { documentId, versionId };
+  }
+
+  it("requeues a failed current version and enqueues it", async () => {
+    const { documentId, versionId } = await failedDocument();
+    enqueue.mockClear();
+    const res = await app.inject({ method: "POST", url: `/documents/${documentId}/retry` });
+    expect(res.statusCode).toBe(202);
+    const row = await pool.query(`SELECT status, error FROM document_versions WHERE id = $1`, [versionId]);
+    expect(row.rows[0]).toEqual({ status: "queued", error: null });
+    expect(enqueue).toHaveBeenCalledWith(versionId, 1);
+  });
+
+  it("accepts exactly one of two simultaneous retries", async () => {
+    const { documentId } = await failedDocument();
+    const codes = await Promise.all([
+      app.inject({ method: "POST", url: `/documents/${documentId}/retry` }),
+      app.inject({ method: "POST", url: `/documents/${documentId}/retry` }),
+    ]);
+    expect(codes.map((r) => r.statusCode).sort()).toEqual([202, 409]);
+  });
+
+  it("returns 409 for a version that is not failed, and changes nothing", async () => {
+    const res = await app.inject({
+      method: "POST",
+      url: "/documents",
+      ...multipart([
+        { name: "type", value: "invoice" },
+        { name: "file", value: pdf, filename: "q.pdf" },
+      ]),
+    });
+    const retry = await app.inject({ method: "POST", url: `/documents/${res.json().documentId}/retry` });
+    expect(retry.statusCode).toBe(409);
+    expect(retry.json().error).toMatch(/current version is 'queued'/);
+  });
+
+  it("returns 404 for an unknown document", async () => {
+    const res = await app.inject({ method: "POST", url: "/documents/doc-nope/retry" });
+    expect(res.statusCode).toBe(404);
+  });
+});
