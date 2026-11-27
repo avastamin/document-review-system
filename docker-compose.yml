@@ -1,0 +1,83 @@
+# `docker compose up` starts everything: Postgres, Redis, a one-shot
+# migrate+seed step, then the API, the worker and the web UI.
+# Database credentials below are local-only development values, not secrets.
+
+x-app-env: &app-env
+  DATABASE_URL: postgres://drs:drs@postgres:5432/drs
+  REDIS_URL: redis://redis:6379
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: drs
+      POSTGRES_PASSWORD: drs
+      POSTGRES_DB: drs
+    ports:
+      # Published for integration tests on the host. 55432 avoids clashing
+      # with a local Postgres on 5432/5433.
+      - "${POSTGRES_HOST_PORT:-55432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U drs -d drs"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    build: { context: ., target: app }
+    command: ["node", "packages/db/dist/bin/setup.js"]
+    environment: *app-env
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: "no"
+
+  api:
+    build: { context: ., target: app }
+    command: ["node", "apps/api/dist/server.js"]
+    environment: *app-env
+    ports:
+      - "3000:3000"
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  worker:
+    build: { context: ., target: app }
+    command: ["node", "apps/worker/dist/main.js"]
+    environment: *app-env
+    # LLM settings (provider, model, key) come from .env if it exists. A
+    # missing .env must not stop the stack from starting.
+    env_file:
+      - path: .env
+        required: false
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    restart: unless-stopped
+
+  web:
+    build: { context: ., target: web }
+    ports:
+      - "${WEB_HOST_PORT:-8088}:80"
+    depends_on:
+      api: { condition: service_healthy }
+    restart: unless-stopped
+
+volumes:
+  pgdata:

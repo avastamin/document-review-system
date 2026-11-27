@@ -1,0 +1,24 @@
+{
+  "name": "@drs/api",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "start": "node dist/server.js"
+  },
+  "dependencies": {
+    "@drs/db": "workspace:*",
+    "@drs/shared": "workspace:*",
+    "@fastify/multipart": "10.1.9",
+    "bullmq": "5.81.6",
+    "fastify": "5.12.8",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/pg": "8.23.1"
+  }
+}

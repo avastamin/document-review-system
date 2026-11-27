@@ -1,0 +1,58 @@
+import type pg from "pg";
+import { claimVersion, completeExtraction, failExtraction, finishRun, startRun, type RunOutcome } from "@drs/db";
+import { buildValueRows } from "@drs/extraction";
+import { LlmError, type LlmClient } from "@drs/llm";
+import type { FieldDefinitions } from "@drs/shared";
+
+export type ProcessDeps = {
+  pool: pg.Pool;
+  llm: LlmClient;
+  fieldDefinitions: FieldDefinitions;
+  leaseSeconds: number;
+};
+
+export type ProcessOutcome =
+  | "not-claimed" // someone else has it, it is not queued, or an earlier version is pending
+  | "extracted"
+  | "failed"
+  | "lost-lease"; // our claim was superseded; our results were discarded
+
+/**
+ * Do one extraction attempt for one version. The job that triggered this is
+ * only a hint: the claim in Postgres decides whether there is work, and every
+ * outcome is written to Postgres before returning.
+ */
+export async function processVersion(deps: ProcessDeps, versionId: string): Promise<ProcessOutcome> {
+  const claim = await claimVersion(deps.pool, versionId, deps.leaseSeconds);
+  if (!claim) return "not-claimed";
+
+  await startRun(deps.pool, claim.id, claim.attempt);
+  const run: RunOutcome = { model: deps.llm.model, prompt: null, rawResponse: null, error: null };
+
+  try {
+    const fields = deps.fieldDefinitions[claim.documentType];
+    if (!fields) throw new Error(`no field definitions for document type "${claim.documentType}"`);
+
+    // PDF text parsing is milestone M2; until then the model sees empty text.
+    const result = await deps.llm.extract({ documentType: claim.documentType, fields, text: "" });
+    run.model = result.model;
+    run.prompt = result.prompt;
+    run.rawResponse = result.rawResponse;
+
+    const rows = buildValueRows(fields, result.output);
+    await finishRun(deps.pool, claim.id, claim.attempt, run);
+    return (await completeExtraction(deps.pool, claim, rows)) ? "extracted" : "lost-lease";
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (error instanceof LlmError) {
+      run.prompt = error.prompt ?? run.prompt;
+      run.rawResponse = error.rawResponse ?? run.rawResponse;
+    }
+    // The run log is best effort; the version status below is what matters.
+    await finishRun(deps.pool, claim.id, claim.attempt, { ...run, error: message }).catch(() => undefined);
+    // If this write itself fails (say Postgres is down), the error propagates
+    // and the version stays 'extracting' until its lease expires; recovery of
+    // expired leases is the reconciler's job (M3).
+    return (await failExtraction(deps.pool, claim, message)) ? "failed" : "lost-lease";
+  }
+}
