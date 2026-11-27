@@ -85,3 +85,89 @@ export const GAP_REASONS = [
   "value_not_in_evidence", // the quote is real but does not contain the value
 ] as const;
 export type GapReason = (typeof GAP_REASONS)[number];
+
+// --- API response shapes (shared by the API and the web app) ---
+
+export type ReviewAction = "approve" | "correct";
+export type ReviewStatus = "pending" | "approved" | "corrected";
+
+export const reviewRequestSchema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("approve"), note: z.string().trim().max(2000).optional() }),
+  z.object({
+    action: z.literal("correct"),
+    value: z.string().trim().min(1, "a correction needs a non-empty value").max(2000),
+    note: z.string().trim().max(2000).optional(),
+  }),
+]);
+export type ReviewRequest = z.infer<typeof reviewRequestSchema>;
+
+export type ReviewView = {
+  id: string;
+  action: ReviewAction;
+  correctedValue: string | null;
+  note: string | null;
+  source: "reviewer" | "carried_over";
+  carriedFromReviewId: string | null;
+  createdAt: string;
+};
+
+/** Mutually exclusive: every value is counted exactly once. */
+export type Progress = {
+  pending: number;
+  approved: number;
+  corrected: number;
+  carriedOver: number; // latest review is a carried-over one (until someone reviews again)
+  total: number;
+};
+
+export type ValueView = {
+  id: string;
+  fieldKey: string;
+  fieldType: FieldType;
+  value: string | null; // what the LLM extracted; null for a gap
+  normalizedValue: string | null;
+  evidence: string | null;
+  evidenceStart: number | null;
+  evidenceEnd: number | null;
+  gapReason: string | null;
+  gapDetail: string | null;
+  reviewStatus: ReviewStatus;
+  carriedOver: boolean;
+  // The value a reviewer has settled on: the correction if the latest review corrects, else the LLM value.
+  effectiveValue: string | null;
+  reviews: ReviewView[]; // full history, oldest first; the last one is current
+  carriedFromVersion: number | null;
+  // Set when the value changed since the baseline version.
+  previous: {
+    valueId: string;
+    versionNumber: number;
+    value: string | null;
+    evidence: string | null;
+    gapReason: string | null;
+    review: ReviewView | null;
+  } | null;
+};
+
+export type VersionSummary = { number: number; status: VersionStatus; createdAt: string; error: string | null };
+
+export type DocumentDetail = {
+  id: string;
+  type: string;
+  title: string;
+  currentVersion: number;
+  versions: VersionSummary[];
+  version: VersionSummary & { isCurrent: boolean; parsedText: string | null };
+  progress: Progress;
+  values: ValueView[];
+};
+
+export type DocumentSummary = {
+  id: string;
+  type: string;
+  title: string;
+  currentVersion: number;
+  status: VersionStatus;
+  error: string | null;
+  updatedAt: string;
+  progress: Progress;
+};

@@ -22,7 +22,7 @@ Legend: `attempts` is the claim counter (also the fencing token). `exp` is conse
 | 4 | Break the LLM: bad key, timeout, malformed output | Pass. Each went to `failed` with the reason; retry after the fix extracted it as attempt 2 |
 | 5 | Hallucinated quotes | Pass. All 5 fields became gaps (`value_not_in_evidence` and `evidence_not_found_in_text`); no value kept |
 | 6 | Bad uploads | Pass (the first run of my drill script was wrong, see below). Rejected uploads stored nothing; unreadable PDFs failed with reasons |
-| 7 | Second version uploaded during extraction | Pass, with v2 inserted by SQL (the versions endpoint is M4). v2 waited, then started 16 ms after v1 finished |
+| 7 | Second version uploaded during extraction | Pass. First run with v2 inserted by SQL (before the endpoint existed); rerun in M4 through `POST /documents/:id/versions` with v2 and v3: strictly in order, each starting about 20 ms after the previous finished |
 | 8 | Stop Postgres mid-extraction | Pass. The worker survived the outage; after Postgres returned, the reconciler requeued the expired lease and attempt 2 completed |
 
 **What went wrong the first time:** no drill found a fault in the system. The first run of drill 6 was invalid because of a bug in my drill script: in zsh, `set -- $c` does not split words, so every upload was sent with type `"invoice notes.txt"` and correctly rejected with 400 "type must be one of". After fixing the script (arguments passed explicitly), the drill ran as intended. In drill 4, malformed LLM output was stored as a multi-line zod message; the message is now one line (`fields: Invalid input: expected array, received string`).
@@ -162,7 +162,26 @@ Version count went from 16 to 18: only the two accepted uploads were stored. Bot
 | 1 | 16:26:47.437 | 16:27:07.540 |
 | 2 | 16:27:07.556 | 16:27:27.595 |
 
-Log: `version 20: not-claimed` (v2's job arrived while v1 was extracting and the claim refused it), `version 19: extracted`, `version 20: extracted` (woken by the "enqueue next version" step 16 ms later). Each version has 5 values and 1 run. To repeat through the real endpoint in M4.
+Log: `version 20: not-claimed` (v2's job arrived while v1 was extracting and the claim refused it), `version 19: extracted`, `version 20: extracted` (woken by the "enqueue next version" step 16 ms later). Each version has 5 values and 1 run.
+
+### Drill 7 again, through the real endpoint (M4)
+
+Fake LLM at 20 s per extraction, default settings. While v1 was extracting, v2 and v3 were uploaded with `POST /documents/:id/versions` (both returned 202 at once, version numbers 2 and 3, `current` moved to v3).
+
+```
+23:16:01  v1=extracting  v2=queued      v3=queued      current=v3
+23:16:24  v1=extracted   v2=extracting  v3=queued      current=v3
+23:16:40  v1=extracted   v2=extracted   v3=extracting  current=v3
+23:17:02  v1=extracted   v2=extracted   v3=extracted   current=v3
+```
+
+| version | run started | run finished |
+|---|---|---|
+| 1 | 17:15:59.394 | 17:16:19.529 |
+| 2 | 17:16:19.551 | 17:16:39.596 |
+| 3 | 17:16:39.616 | 17:16:59.648 |
+
+Each version started about 20 ms after the previous one finished; early jobs for v2 and v3 were refused by the claim (`version 10: not-claimed`, `version 11: not-claimed` twice). Every version has 5 values, 1 attempt and 1 run. Carry-over ran against the right baseline each time: v2 linked to v1 and v3 to v2 (5 unchanged links each; the fake returns only gaps and nothing was reviewed, so nothing was carried and all 5 stay pending).
 
 ## 8. Stop Postgres mid-extraction
 
@@ -189,4 +208,3 @@ The worker process did not crash (one "worker starting" line for the container a
 ## Not covered here
 
 - Drill 9 (`docker compose down -v && up --build` on a clean clone) belongs to M6.
-- Drill 7 through the real `POST /documents/:id/versions` endpoint: M4.

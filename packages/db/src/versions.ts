@@ -1,5 +1,6 @@
 import type pg from "pg";
 import type { ValueRow } from "@drs/extraction";
+import { applyCarryOver } from "./carryover.js";
 import { withTransaction, type Queryable } from "./pool.js";
 
 export type ClaimedVersion = {
@@ -63,7 +64,8 @@ export async function saveParsedText(
 }
 
 /**
- * Write the values and mark the version 'extracted' in one transaction.
+ * Write the values, mark the version 'extracted', and run carry-over from the
+ * baseline version, all in one transaction.
  * The status update is the fence: it only matches while this worker's attempt
  * is still the current one. If the lease expired and the version was handed to
  * someone else, nothing is written and this returns false.
@@ -103,6 +105,7 @@ export async function completeExtraction(
         rows.map((r) => r.gapDetail),
       ],
     );
+    await applyCarryOver(client, claim.id);
     return true;
   });
 }

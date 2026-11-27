@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type pg from "pg";
+import { claimVersion, completeExtraction, saveParsedText } from "@drs/db";
 import { createTestDatabase } from "@drs/db/testing";
+import { buildValueRows } from "@drs/extraction";
 import { loadFieldDefinitions } from "@drs/shared/node";
 import { buildApp } from "./app.js";
 
@@ -200,5 +202,171 @@ describe("error handler", () => {
     expect(res.body).not.toMatch(/relation|SELECT|documents|42P01/);
     expect(lines.join("")).toContain('relation \\"documents\\" does not exist');
     await instance.close();
+  });
+});
+
+// --- M4: versions, reviews, read models ---
+
+const TEXT = "Invoice Number: INV-1\nIssue Date: 2025-09-14\nDue Date: 2025-10-14\nACME LLC\nTotal Due: $100.00";
+const ANSWERS: Record<string, [string, string]> = {
+  invoice_number: ["INV-1", "Invoice Number: INV-1"],
+  issue_date: ["2025-09-14", "Issue Date: 2025-09-14"],
+  due_date: ["2025-10-14", "Due Date: 2025-10-14"],
+  vendor_name: ["ACME LLC", "ACME LLC"],
+  total_amount: ["$100.00", "Total Due: $100.00"],
+};
+
+/** Stand in for the worker: claim, store text, write values (and carry-over) for a version. */
+async function extract(versionId: string, text = TEXT, answers = ANSWERS) {
+  const defs = (await loadFieldDefinitions()).invoice!;
+  const claim = (await claimVersion(pool, versionId, 60))!;
+  await saveParsedText(pool, claim, text);
+  const output = {
+    fields: Object.entries(answers).map(([field, [value, evidence]]) =>
+      text.includes(evidence) ? { field, value, evidence, reason: null } : { field, value: null, evidence: null, reason: "absent" },
+    ),
+  };
+  await completeExtraction(pool, claim, buildValueRows(defs, output, text));
+}
+
+async function uploadInvoice(file: Buffer = pdf) {
+  const res = await app.inject({
+    method: "POST",
+    url: "/documents",
+    ...multipart([
+      { name: "type", value: "invoice" },
+      { name: "file", value: file, filename: "inv.pdf" },
+    ]),
+  });
+  return res.json() as { documentId: string; versionId: string };
+}
+const uploadVersion = (documentId: string, file: Buffer = pdf) =>
+  app.inject({ method: "POST", url: `/documents/${documentId}/versions`, ...multipart([{ name: "file", value: file, filename: "v.pdf" }]) });
+const getDoc = async (url: string) => (await app.inject({ method: "GET", url })).json();
+const review = (valueId: string, body: unknown) => app.inject({ method: "POST", url: `/values/${valueId}/review`, payload: body as object });
+
+describe("POST /documents/:id/versions", () => {
+  it("queues the next version, moves the current version, and allows an identical file", async () => {
+    const { documentId } = await uploadInvoice();
+    enqueue.mockClear();
+    const v2 = await uploadVersion(documentId); // the same bytes as version 1
+    expect(v2.statusCode).toBe(202);
+    expect(v2.json()).toMatchObject({ documentId, versionNo: 2, status: "queued" });
+    expect(enqueue).toHaveBeenCalledWith(v2.json().versionId, 0);
+    const v3 = await uploadVersion(documentId);
+    expect(v3.json().versionNo).toBe(3);
+    const doc = await getDoc(`/documents/${documentId}`);
+    expect(doc.currentVersion).toBe(3);
+    expect(doc.versions.map((v: { number: number; status: string }) => [v.number, v.status])).toEqual([
+      [1, "queued"],
+      [2, "queued"],
+      [3, "queued"],
+    ]);
+  });
+
+  it("returns 404 for an unknown document and validates the file like POST /documents", async () => {
+    expect((await uploadVersion("doc-nope")).statusCode).toBe(404);
+    const { documentId } = await uploadInvoice();
+    const notPdf = await uploadVersion(documentId, Buffer.from("hello"));
+    expect(notPdf.statusCode).toBe(400);
+    expect(notPdf.json().error).toMatch(/not a PDF/);
+    const tooBig = await uploadVersion(documentId, Buffer.concat([pdf, Buffer.alloc(2048)]));
+    expect(tooBig.statusCode).toBe(413);
+  });
+});
+
+describe("POST /values/:id/review", () => {
+  it("approves, corrects (latest wins), and returns the value and current progress", async () => {
+    const { documentId, versionId } = await uploadInvoice();
+    await extract(versionId);
+    const [first, second] = (await getDoc(`/documents/${documentId}`)).values;
+
+    const approved = await review(first.id, { action: "approve" });
+    expect(approved.statusCode).toBe(200);
+    expect(approved.json().value).toMatchObject({ id: first.id, reviewStatus: "approved", carriedOver: false });
+    expect(approved.json().progress).toMatchObject({ versionNumber: 1, pending: 4, approved: 1, total: 5 });
+
+    const corrected = await review(first.id, { action: "correct", value: " INV-2 ", note: "typo on the PDF" });
+    expect(corrected.json().value).toMatchObject({ reviewStatus: "corrected", effectiveValue: "INV-2", value: "INV-1" });
+    expect(corrected.json().value.reviews.map((r: { action: string }) => r.action)).toEqual(["approve", "correct"]);
+    expect(corrected.json().progress).toMatchObject({ pending: 4, approved: 0, corrected: 1 });
+
+    await review(second.id, { action: "approve", note: "checked" });
+    const progress = (await app.inject({ method: "GET", url: `/documents/${documentId}/progress` })).json();
+    expect(progress).toEqual({ versionNumber: 1, pending: 3, approved: 1, corrected: 1, carriedOver: 0, total: 5 });
+  });
+
+  it("rejects a correction without a value, and unknown values", async () => {
+    const { documentId, versionId } = await uploadInvoice();
+    await extract(versionId);
+    const [first] = (await getDoc(`/documents/${documentId}`)).values;
+    const empty = await review(first.id, { action: "correct", value: "   " });
+    expect(empty.statusCode).toBe(400);
+    expect(empty.json().error).toMatch(/non-empty value/);
+    expect((await review(first.id, { action: "delete" })).statusCode).toBe(400);
+    expect((await review("999999", { action: "approve" })).statusCode).toBe(404);
+    expect((await review("abc", { action: "approve" })).statusCode).toBe(404);
+  });
+
+  it("works on a value of an older version and does not change the current version's progress", async () => {
+    const { documentId, versionId } = await uploadInvoice();
+    await extract(versionId);
+    const v2 = (await uploadVersion(documentId)).json();
+    await extract(v2.versionId);
+    const oldValue = (await getDoc(`/documents/${documentId}?version=1`)).values[0];
+    const res = await review(oldValue.id, { action: "approve" });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().value.reviewStatus).toBe("approved");
+    expect(res.json().progress).toMatchObject({ versionNumber: 2, pending: 5 });
+  });
+});
+
+describe("GET /documents/:id", () => {
+  it("returns each version with its own text, and changed values with what the previous version said", async () => {
+    const { documentId, versionId } = await uploadInvoice();
+    await extract(versionId);
+    for (const v of (await getDoc(`/documents/${documentId}`)).values) await review(v.id, { action: "approve" });
+    const v2 = (await uploadVersion(documentId)).json();
+    const shifted = `REVISED\n${TEXT.replace("$100.00", "$120.00")}`;
+    await extract(v2.versionId, shifted, { ...ANSWERS, total_amount: ["$120.00", "Total Due: $120.00"] });
+
+    const current = await getDoc(`/documents/${documentId}`);
+    expect(current.version).toMatchObject({ number: 2, isCurrent: true, status: "extracted", parsedText: shifted });
+    expect(current.progress).toEqual({ pending: 1, approved: 0, corrected: 0, carriedOver: 4, total: 5 });
+    const total = current.values.find((v: { fieldKey: string }) => v.fieldKey === "total_amount");
+    expect(total).toMatchObject({ reviewStatus: "pending", carriedOver: false, value: "$120.00", evidence: "Total Due: $120.00" });
+    expect(shifted.slice(total.evidenceStart, total.evidenceEnd)).toBe("Total Due: $120.00");
+    expect(total.previous).toMatchObject({ versionNumber: 1, value: "$100.00", evidence: "Total Due: $100.00", review: { action: "approve" } });
+    const invoice = current.values.find((v: { fieldKey: string }) => v.fieldKey === "invoice_number");
+    expect(invoice).toMatchObject({ reviewStatus: "approved", carriedOver: true, carriedFromVersion: 1, previous: null });
+
+    const v1 = await getDoc(`/documents/${documentId}?version=1`);
+    expect(v1.version).toMatchObject({ number: 1, isCurrent: false, parsedText: TEXT });
+    expect(v1.progress).toMatchObject({ approved: 5, pending: 0 });
+  });
+
+  it("returns 404 for an unknown document or version, and 400 for a bad version", async () => {
+    const { documentId } = await uploadInvoice();
+    expect((await app.inject({ method: "GET", url: "/documents/doc-nope" })).statusCode).toBe(404);
+    expect((await app.inject({ method: "GET", url: `/documents/${documentId}?version=7` })).statusCode).toBe(404);
+    expect((await app.inject({ method: "GET", url: `/documents/${documentId}?version=zero` })).statusCode).toBe(400);
+    expect((await app.inject({ method: "GET", url: "/documents/doc-nope/progress" })).statusCode).toBe(404);
+  });
+});
+
+describe("GET /documents", () => {
+  it("lists documents with status, current version number and progress that adds up", async () => {
+    const { documentId, versionId } = await uploadInvoice();
+    await extract(versionId);
+    const [first] = (await getDoc(`/documents/${documentId}`)).values;
+    await review(first.id, { action: "approve" });
+    const list = await getDoc("/documents");
+    const entry = list.find((d: { id: string }) => d.id === documentId);
+    expect(entry).toMatchObject({ type: "invoice", currentVersion: 1, status: "extracted", error: null });
+    expect(entry.progress).toEqual({ pending: 4, approved: 1, corrected: 0, carriedOver: 0, total: 5 });
+    for (const d of list) {
+      const p = d.progress;
+      expect(p.pending + p.approved + p.corrected + p.carriedOver).toBe(p.total);
+    }
   });
 });

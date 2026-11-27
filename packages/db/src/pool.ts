@@ -28,3 +28,8 @@ export async function withTransaction<T>(pool: pg.Pool, fn: (client: pg.PoolClie
     client.release();
   }
 }
+
+/** Cheap connectivity check for health endpoints. */
+export async function ping(db: Queryable): Promise<void> {
+  await db.query("SELECT 1");
+}

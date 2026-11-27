@@ -57,6 +57,9 @@ importers:
         specifier: 4.6.7
         version: 4.6.7
     devDependencies:
+      '@drs/extraction':
+        specifier: workspace:*
+        version: link:../../packages/extraction
       '@types/pg':
         specifier: 8.23.1
         version: 8.23.1

@@ -6,6 +6,14 @@ import { normalizeValue } from "./normalize.js";
 
 export { normalizeWhitespace, validateEvidence, valueInEvidence, type EvidenceCheck, type NormalizedText } from "./evidence.js";
 export {
+  decideCarryOver,
+  sameValue,
+  type BaselineValue,
+  type CarryOverDecision,
+  type ChangeReason,
+  type ComparableValue,
+} from "./carryover.js";
+export {
   normalizeValue,
   normalizeString,
   normalizeNumber,
