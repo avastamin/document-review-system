@@ -12,19 +12,20 @@ docker compose up --build
 ```
 
 Replace the placeholder, do not just add to the file: if `ANTHROPIC_API_KEY` is left as `your-key-here`, the documents fail with an Anthropic `401 authentication_error`.
+If your key does not have access to `claude-sonnet-5-5` (the default model), set `LLM_MODEL` in `.env` to a model it can use, then run `docker compose up -d worker`. Documents that failed in the meantime can be retried with the Retry button.
 
 That starts Postgres, Redis, a one-shot `migrate` service (migrations, then an idempotent seed of version 1 of the three sample documents), the API, the worker and the web UI. The worker uses the real Anthropic client by default (`LLM_PROVIDER=anthropic`, `LLM_MODEL=claude-sonnet-5-5`). Without a key the stack still starts; when there is no `.env` or the key is empty, the documents show `failed` with "ANTHROPIC_API_KEY is not set. Add it to .env (see .env.example), restart the worker, then retry." Following that message works: with the key added, `docker compose up -d worker`, then retry each document (the Retry button in the UI, or `POST /documents/:id/retry`); this was tested through the API on all three seeded documents.
 
-| What | Where |
-|---|---|
-| Review UI | http://localhost:8088 |
-| API | http://localhost:3000 |
+| What                                | Where                                     |
+| ----------------------------------- | ----------------------------------------- |
+| Review UI                           | http://localhost:8088                     |
+| API                                 | http://localhost:3000                     |
 | Postgres (for tests and inspection) | `localhost:55432`, user/password/db `drs` |
-| Redis (for tests) | `localhost:56379` |
+| Redis (for tests)                   | `localhost:56379`                         |
 
 **Stop and reset.** `docker compose down` stops the stack and keeps the data; `docker compose down -v` also deletes the database volume, so the next `docker compose up` starts from a clean, freshly seeded database.
 
-**What to click first.** Open *Invoice — Meridian Office Supplies*. Approve all five values. At the bottom of the page, upload `fixtures/documents/invoice-001.v2.pdf` as a new version. When it finishes (a few seconds), exactly two values come back as **Changed, needs review** (due date and total amount), each with the previous value, quote and review beside it; the other three show **Carried over · approved**. The version selector opens version 1, read-only, with its own text.
+**What to click first.** Open _Invoice — Meridian Office Supplies_. Approve all five values. At the bottom of the page, upload `fixtures/documents/invoice-001.v2.pdf` as a new version. When it finishes (a few seconds), exactly two values come back as **Changed, needs review** (due date and total amount), each with the previous value, quote and review beside it; the other three show **Carried over · approved**. The version selector opens version 1, read-only, with its own text.
 
 **Local development.** `corepack enable` (pnpm is pinned in `package.json`), `pnpm install`, `docker compose up -d postgres redis` (integration tests use a real Postgres and Redis), then `pnpm turbo run build test lint typecheck`. That one command runs every test: 149 tests, of which the real-LLM acceptance test is skipped unless you point it at a running stack:
 
@@ -87,19 +88,19 @@ reviews              append-only: action (approve | correct), corrected_value, n
 
 **Failure drills** (full evidence in [docs/DRILLS.md](docs/DRILLS.md); default settings, a fake LLM taking 20 s; the timing-dependent drills were re-run after the lease and deadline were split):
 
-| Drill | Result |
-|---|---|
-| Kill the worker mid-extraction | Recovered through the lease; done 43 s later, one set of values |
-| Restart the worker mid-extraction | Handed back gracefully; done 22 s later |
-| `FLUSHALL` + `docker compose restart` | Queued job rebuilt from Postgres; in-flight work recovered through the lease; 42 s |
-| `FLUSHALL` + `docker compose stop` / `up` | Graceful hand-back; 45 s |
-| LLM call hangs | Lease kept alive by the heartbeat; the worker aborted the call at the 90 s deadline and marked the version `failed`; retry succeeds |
-| Retry clicked twice; two workers on duplicate jobs | 202 + 409; 16 jobs for 4 versions → 4 extractions, 12 refused |
-| Bad key, timeout, malformed LLM output | `failed` with the reason; retry after the fix succeeds |
-| Hallucinated quotes | Every field became a gap; no value kept |
-| Non-PDF, unknown type, too big, corrupt PDF, no text layer | 400 / 400 / 413, nothing stored; the last two fail visibly with reasons |
-| New versions during extraction | Strictly in order, each linked to its baseline |
-| Postgres stopped 25 s | API returned 503 with no internal details; worker survived; recovered 47 s after the stop |
+| Drill                                                      | Result                                                                                                                              |
+| ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| Kill the worker mid-extraction                             | Recovered through the lease; done 43 s later, one set of values                                                                     |
+| Restart the worker mid-extraction                          | Handed back gracefully; done 22 s later                                                                                             |
+| `FLUSHALL` + `docker compose restart`                      | Queued job rebuilt from Postgres; in-flight work recovered through the lease; 42 s                                                  |
+| `FLUSHALL` + `docker compose stop` / `up`                  | Graceful hand-back; 45 s                                                                                                            |
+| LLM call hangs                                             | Lease kept alive by the heartbeat; the worker aborted the call at the 90 s deadline and marked the version `failed`; retry succeeds |
+| Retry clicked twice; two workers on duplicate jobs         | 202 + 409; 16 jobs for 4 versions → 4 extractions, 12 refused                                                                       |
+| Bad key, timeout, malformed LLM output                     | `failed` with the reason; retry after the fix succeeds                                                                              |
+| Hallucinated quotes                                        | Every field became a gap; no value kept                                                                                             |
+| Non-PDF, unknown type, too big, corrupt PDF, no text layer | 400 / 400 / 413, nothing stored; the last two fail visibly with reasons                                                             |
+| New versions during extraction                             | Strictly in order, each linked to its baseline                                                                                      |
+| Postgres stopped 25 s                                      | API returned 503 with no internal details; worker survived; recovered 47 s after the stop                                           |
 
 Caveat: `docker compose restart` signals Postgres and the worker at the same time, so the graceful hand-back cannot reach the database and recovery falls back to the lease (about 42 s instead of about 22 s with the 20 s fake extraction). `docker compose stop` respects the dependency order.
 
@@ -107,13 +108,13 @@ Caveat: `docker compose restart` signals Postgres and the worker at the same tim
 
 **Evidence validation.** Every value must come with a quote, and the quote must appear verbatim in that version's parsed text. Both sides are normalized the same way: line breaks unified, runs of whitespace (including non-breaking spaces) collapsed to one space, ends trimmed. Nothing else: no case folding, no punctuation or quote-style changes, no fuzzy matching. The value as written must also appear inside its own quote. A failure keeps no value; it becomes a gap (`value: null`) with a reason:
 
-| Gap reason | Meaning |
-|---|---|
-| `not_found` | The model says the field is not in the document (its reason is kept in `gap_detail`) |
-| `evidence_not_found_in_text` | The quote is not in the text: likely hallucinated |
-| `value_not_in_evidence` | The quote is real but does not contain the value |
-| `evidence_missing`, `evidence_empty` | No usable quote |
-| `not_returned`, `duplicate_field` | The model skipped a field or answered it twice |
+| Gap reason                           | Meaning                                                                              |
+| ------------------------------------ | ------------------------------------------------------------------------------------ |
+| `not_found`                          | The model says the field is not in the document (its reason is kept in `gap_detail`) |
+| `evidence_not_found_in_text`         | The quote is not in the text: likely hallucinated                                    |
+| `value_not_in_evidence`              | The quote is real but does not contain the value                                     |
+| `evidence_missing`, `evidence_empty` | No usable quote                                                                      |
+| `not_returned`, `duplicate_field`    | The model skipped a field or answered it twice                                       |
 
 The match is mapped back to offsets in the original text, which the UI uses to highlight the quote.
 
@@ -126,30 +127,30 @@ The match is mapped back to offsets in the original text, which the UI uses to h
 
 Offsets and whole-document hashes are never compared, so a document whose text shifts (a new header, reflowed lines) still carries over. A correction is compared by the LLM value it was made on, and carried as a correction.
 
-| Case | Result |
-|---|---|
-| Same value, old quote still present | Carried over (approval or correction), marked as such |
-| Value changed (even if the old quote is still somewhere in the text) | Pending; previous value, quote and review shown |
-| Value equal but the old quote is gone | Pending (evidence changed) |
-| Baseline never reviewed | Linked, nothing to carry, pending |
-| Gap before and gap now, same reason | Review of the gap carried over |
-| Gap with a different reason; gap ↔ value | Pending, previous shown |
-| Identical file uploaded again | Everything carried over |
+| Case                                                                 | Result                                                |
+| -------------------------------------------------------------------- | ----------------------------------------------------- |
+| Same value, old quote still present                                  | Carried over (approval or correction), marked as such |
+| Value changed (even if the old quote is still somewhere in the text) | Pending; previous value, quote and review shown       |
+| Value equal but the old quote is gone                                | Pending (evidence changed)                            |
+| Baseline never reviewed                                              | Linked, nothing to carry, pending                     |
+| Gap before and gap now, same reason                                  | Review of the gap carried over                        |
+| Gap with a different reason; gap ↔ value                             | Pending, previous shown                               |
+| Identical file uploaded again                                        | Everything carried over                               |
 
 Carry-over runs in the same transaction as the values and the status change. Running it twice adds nothing (unique index + `ON CONFLICT DO NOTHING`). **A review added to an old version after the new version was extracted stays on the old version**; it is not pushed forward. The baseline values are locked during carry-over, so a review is either fully carried or not carried at all.
 
 ## Decisions the brief left open
 
-| Question | Choice | Why |
-|---|---|---|
-| Correction replaces the value or lives beside it? | Beside it, append-only reviews | Keeps what the LLM said, gives an audit trail, and lets carry-over compare LLM values |
-| New version while the previous is still extracting? | Accept, queue, run versions of a document in order | Gives carry-over a well-defined baseline; nothing is rejected or lost |
-| Identical file as a new version? | Accepted | Not forbidden by the brief; everything carries over |
-| What does "unchanged" mean? | Same normalized LLM value AND old quote still verbatim in the new text | Robust to shifted text and to the model picking a slightly different quote |
-| Store parsed text or re-parse? | Store per version | Version N is always checked and shown against its own text |
-| Live updates: poll, stream or refresh? | Poll every 2 s only while something is queued or extracting | Status changes a few times per document; no extra endpoint or connection management; survives restarts |
-| LLM output format | Structured output (`output_config.format`, JSON schema) on `claude-sonnet-5-5`, validated again with zod | See below |
-| Older versions in the UI | Read-only, with a clear notice | The API accepts reviews on any version, but reviewing superseded values in the UI invites confusion |
+| Question                                            | Choice                                                                                                   | Why                                                                                                    |
+| --------------------------------------------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| Correction replaces the value or lives beside it?   | Beside it, append-only reviews                                                                           | Keeps what the LLM said, gives an audit trail, and lets carry-over compare LLM values                  |
+| New version while the previous is still extracting? | Accept, queue, run versions of a document in order                                                       | Gives carry-over a well-defined baseline; nothing is rejected or lost                                  |
+| Identical file as a new version?                    | Accepted                                                                                                 | Not forbidden by the brief; everything carries over                                                    |
+| What does "unchanged" mean?                         | Same normalized LLM value AND old quote still verbatim in the new text                                   | Robust to shifted text and to the model picking a slightly different quote                             |
+| Store parsed text or re-parse?                      | Store per version                                                                                        | Version N is always checked and shown against its own text                                             |
+| Live updates: poll, stream or refresh?              | Poll every 2 s only while something is queued or extracting                                              | Status changes a few times per document; no extra endpoint or connection management; survives restarts |
+| LLM output format                                   | Structured output (`output_config.format`, JSON schema) on `claude-sonnet-5-5`, validated again with zod | See below                                                                                              |
+| Older versions in the UI                            | Read-only, with a clear notice                                                                           | The API accepts reviews on any version, but reviewing superseded values in the UI invites confusion    |
 
 **LLM details worth knowing:**
 
