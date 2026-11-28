@@ -44,7 +44,7 @@ function respond(req: ExtractionRequest): ExtractionOutput {
 describe("processVersion", () => {
   it("parses the PDF, validates evidence against its text, and writes one row per field", async () => {
     const versionId = await queuedInvoice();
-    const deps = { pool, llm: new FakeLlmClient({ respond }), fieldDefinitions, leaseSeconds: 60 };
+    const deps = { pool, llm: new FakeLlmClient({ respond }), fieldDefinitions, leaseSeconds: 60, heartbeatSeconds: 20, deadlineSeconds: 90 };
     expect((await processVersion(deps, versionId)).outcome).toBe("extracted");
 
     const version = await pool.query(`SELECT parsed_text FROM document_versions WHERE id = $1`, [versionId]);
@@ -69,7 +69,7 @@ describe("processVersion", () => {
 
   it("of eight concurrent jobs for one version, exactly one does the work", async () => {
     const versionId = await queuedInvoice();
-    const deps = { pool, llm: new FakeLlmClient(), fieldDefinitions, leaseSeconds: 60 };
+    const deps = { pool, llm: new FakeLlmClient(), fieldDefinitions, leaseSeconds: 60, heartbeatSeconds: 20, deadlineSeconds: 90 };
     const outcomes = await Promise.all(Array.from({ length: 8 }, () => processVersion(deps, versionId)));
     expect(outcomes.map((o) => o.outcome).sort()).toEqual(["extracted", ...Array(7).fill("not-claimed")]);
     const count = await pool.query(`SELECT count(*)::int AS n FROM extracted_values`);
@@ -78,7 +78,7 @@ describe("processVersion", () => {
 
   it("fails a version whose PDF cannot be read, with the reason", async () => {
     const versionId = await queuedInvoice(Buffer.from("%PDF-1.4 truncated garbage"));
-    const deps = { pool, llm: new FakeLlmClient(), fieldDefinitions, leaseSeconds: 60 };
+    const deps = { pool, llm: new FakeLlmClient(), fieldDefinitions, leaseSeconds: 60, heartbeatSeconds: 20, deadlineSeconds: 90 };
     expect((await processVersion(deps, versionId)).outcome).toBe("failed");
     const v = await pool.query(`SELECT status, error FROM document_versions`);
     expect(v.rows[0].status).toBe("failed");
@@ -87,7 +87,7 @@ describe("processVersion", () => {
 
   it("turns an LLM error into a failed version with a reason, keeping the prompt and parsed text", async () => {
     const versionId = await queuedInvoice();
-    const deps = { pool, llm: new FakeLlmClient({ failure: "error" }), fieldDefinitions, leaseSeconds: 60 };
+    const deps = { pool, llm: new FakeLlmClient({ failure: "error" }), fieldDefinitions, leaseSeconds: 60, heartbeatSeconds: 20, deadlineSeconds: 90 };
     expect((await processVersion(deps, versionId)).outcome).toBe("failed");
     const v = await pool.query(`SELECT status, error, lease_expires_at, parsed_text FROM document_versions`);
     expect(v.rows[0]).toMatchObject({ status: "failed", lease_expires_at: null });
@@ -100,10 +100,36 @@ describe("processVersion", () => {
 
   it("records malformed LLM output as a failure with the raw response", async () => {
     const versionId = await queuedInvoice();
-    const deps = { pool, llm: new FakeLlmClient({ failure: "malformed" }), fieldDefinitions, leaseSeconds: 60 };
+    const deps = { pool, llm: new FakeLlmClient({ failure: "malformed" }), fieldDefinitions, leaseSeconds: 60, heartbeatSeconds: 20, deadlineSeconds: 90 };
     expect((await processVersion(deps, versionId)).outcome).toBe("failed");
     const run = await pool.query(`SELECT raw_response, error FROM extraction_runs`);
     expect(run.rows[0].raw_response).toContain("not-an-array");
     expect(run.rows[0].error).toMatch(/failed validation/);
+  });
+
+  it("fails a hung extraction when its deadline passes, independently of the lease", async () => {
+    const versionId = await queuedInvoice();
+    // A provider that never answers; a lease (60 s) far longer than the deadline (1 s).
+    const deps = { pool, llm: new FakeLlmClient({ failure: "hang" }), fieldDefinitions, leaseSeconds: 60, heartbeatSeconds: 20, deadlineSeconds: 1 };
+    const started = Date.now();
+    expect((await processVersion(deps, versionId)).outcome).toBe("failed");
+    expect(Date.now() - started).toBeLessThan(3_000);
+    const v = await pool.query(`SELECT status, error, lease_expires_at, expired_leases FROM document_versions`);
+    expect(v.rows[0]).toMatchObject({ status: "failed", lease_expires_at: null, expired_leases: 0 });
+    expect(v.rows[0].error).toMatch(/extraction deadline of 1 s exceeded/);
+    const run = await pool.query(`SELECT error, finished_at FROM extraction_runs`);
+    expect(run.rows[0].error).toMatch(/deadline/);
+    expect(run.rows[0].finished_at).not.toBeNull();
+  });
+
+  it("keeps renewing the lease while a slow extraction is still inside its deadline", async () => {
+    const versionId = await queuedInvoice();
+    // Lease 2 s, heartbeat 1 s, extraction 3.5 s: without renewals the lease would expire mid-way.
+    const deps = { pool, llm: new FakeLlmClient({ delayMs: 3_500 }), fieldDefinitions, leaseSeconds: 2, heartbeatSeconds: 1, deadlineSeconds: 30 };
+    const work = processVersion(deps, versionId);
+    await new Promise((r) => setTimeout(r, 2_500));
+    const mid = await pool.query(`SELECT status, lease_expires_at > now() AS lease_live FROM document_versions WHERE id = $1`, [versionId]);
+    expect(mid.rows[0]).toEqual({ status: "extracting", lease_live: true });
+    expect((await work).outcome).toBe("extracted");
   });
 });

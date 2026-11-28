@@ -21,6 +21,9 @@ export type ProcessDeps = {
   llm: LlmClient;
   fieldDefinitions: FieldDefinitions;
   leaseSeconds: number;
+  heartbeatSeconds: number;
+  // Hard cap on one attempt; when it passes the work is aborted and the version fails.
+  deadlineSeconds: number;
 };
 
 export type ProcessOutcome =
@@ -47,7 +50,7 @@ export async function processVersion(deps: ProcessDeps, versionId: string, signa
     heartbeat(deps.pool, claim, deps.leaseSeconds).catch((error: unknown) => {
       console.error(`version ${claim.id}: heartbeat failed:`, error instanceof Error ? error.message : error);
     });
-  }, (deps.leaseSeconds * 1000) / 3);
+  }, deps.heartbeatSeconds * 1000);
 
   try {
     const outcome = await attempt(deps, claim, signal);
@@ -61,8 +64,12 @@ export async function processVersion(deps: ProcessDeps, versionId: string, signa
 async function attempt(
   deps: ProcessDeps,
   claim: ClaimedVersion,
-  signal: AbortSignal | undefined,
+  shutdown: AbortSignal | undefined,
 ): Promise<"extracted" | "failed" | "lost-lease" | "released"> {
+  // Two reasons to stop early, kept apart so the outcome is right: a shutdown
+  // gives the version back; a missed deadline fails it.
+  const deadline = AbortSignal.timeout(deps.deadlineSeconds * 1000);
+  const signal = shutdown ? AbortSignal.any([shutdown, deadline]) : deadline;
   await startRun(deps.pool, claim.id, claim.attempt);
   const run: RunOutcome = { model: deps.llm.model, prompt: null, rawResponse: null, error: null };
 
@@ -75,7 +82,7 @@ async function attempt(
     const text = await extractPdfText(claim.pdf);
     if (!(await saveParsedText(deps.pool, claim, text))) return "lost-lease";
 
-    signal?.throwIfAborted();
+    signal.throwIfAborted();
     const result = await deps.llm.extract({ documentType: claim.documentType, fields, text }, { signal });
     // From here on the answer is in hand: write it even if a shutdown starts,
     // rather than throw away a paid-for result.
@@ -88,7 +95,7 @@ async function attempt(
     await finishRun(deps.pool, claim.id, claim.attempt, run);
     return (await completeExtraction(deps.pool, claim, rows)) ? "extracted" : "lost-lease";
   } catch (error) {
-    if (signal?.aborted) {
+    if (shutdown?.aborted) {
       // Shutting down: not a failure of the document. Give the claim back so
       // the next worker starts at once instead of waiting for the lease.
       await finishRun(deps.pool, claim.id, claim.attempt, {
@@ -97,7 +104,11 @@ async function attempt(
       }).catch(() => undefined);
       return (await releaseClaim(deps.pool, claim)) ? "released" : "lost-lease";
     }
-    const message = error instanceof Error ? error.message : String(error);
+    const message = deadline.aborted
+      ? `extraction deadline of ${deps.deadlineSeconds} s exceeded: no result from the LLM in time (aborted); retry to try again`
+      : error instanceof Error
+        ? error.message
+        : String(error);
     if (error instanceof LlmError) {
       run.prompt = error.prompt ?? run.prompt;
       run.rawResponse = error.rawResponse ?? run.rawResponse;

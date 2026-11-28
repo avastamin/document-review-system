@@ -64,6 +64,8 @@ const deps = (overrides: Record<string, null> = {}) => ({
   llm: new FakeLlmClient({ respond: (req) => readInvoice(req, overrides) }),
   fieldDefinitions,
   leaseSeconds: 60,
+  heartbeatSeconds: 20,
+  deadlineSeconds: 90,
 });
 
 async function extractedV1(overrides: Record<string, null> = {}) {

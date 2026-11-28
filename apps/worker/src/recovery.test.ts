@@ -48,7 +48,7 @@ beforeEach(async () => {
 });
 
 const deps = () => ({ db: pool, queue, maxExpiredLeases: 3, leaseSeconds: 60 });
-const processDeps = () => ({ pool, llm: new FakeLlmClient(), fieldDefinitions, leaseSeconds: 60 });
+const processDeps = () => ({ pool, llm: new FakeLlmClient(), fieldDefinitions, leaseSeconds: 60, heartbeatSeconds: 20, deadlineSeconds: 90 });
 
 async function queuedDocument(id: string): Promise<string> {
   const created = await createDocument(pool, { id, type: "invoice", title: id, pdf, contentHash: sha256(pdf) });

@@ -97,7 +97,7 @@ describe("SIGTERM", () => {
   it("the released version is then extracted normally by the next attempt", async () => {
     const created = await createDocument(pool, { id: "doc-sigterm-2", type: "invoice", title: "t", pdf, contentHash: sha256(pdf) });
     const versionId = created!.versionId;
-    const deps = { pool, llm: new FakeLlmClient({ delayMs: 5_000 }), fieldDefinitions: await loadFieldDefinitions(), leaseSeconds: 60 };
+    const deps = { pool, llm: new FakeLlmClient({ delayMs: 5_000 }), fieldDefinitions: await loadFieldDefinitions(), leaseSeconds: 60, heartbeatSeconds: 20, deadlineSeconds: 90 };
     const controller = new AbortController();
     const work = processVersion(deps, versionId, controller.signal);
     await waitFor(async () => (await row(versionId)).status === "extracting", 5_000);

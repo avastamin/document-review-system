@@ -115,16 +115,16 @@ The unique key on `values` makes double extraction harmless.
 **Worker path**
 
 1. **Claim atomically:** `UPDATE document_versions SET status='extracting', lease_expires_at=now()+<lease>, attempts=attempts+1 WHERE id=$1 AND status='queued' AND NOT EXISTS (SELECT 1 FROM document_versions e WHERE e.document_id = document_versions.document_id AND e.version_no < document_versions.version_no AND e.status IN ('queued','extracting')) RETURNING *`. No row means another worker has it, or an earlier version of the same document is still running, so exit quietly. When a version finishes (`extracted` or `failed`), enqueue the next queued version of that document. The reconciler covers this too.
-2. Heartbeat the lease while working. The LLM call's total budget is 75% of the lease; per-request timeout = budget / (max retries + 1), so a 120 s lease gives 30 s × 3 attempts and a hung call cannot outlive it.
+2. Two separate clocks. **Lease (liveness):** default 20 s, renewed by a fenced heartbeat every 7 s; it only proves the worker is alive and never limits how long work may take. **Extraction deadline (hung work):** default 90 s per attempt, enforced by the worker with an abort signal; each LLM request times out after 30 s and the SDK retries as many whole attempts as fit (3). When the deadline passes, abort the call and set `failed` with "extraction deadline of 90 s exceeded…". A shutdown abort is told apart from a deadline abort: shutdown hands the version back (`queued`, not counted as an expired lease), the deadline fails it. All values are configurable from compose.
 3. Parse the PDF; save `parsed_text` on the version.
 4. Call the LLM (structured output; model from `LLM_MODEL`). Store prompt and raw response in `extraction_runs`.
 5. Validate evidence per field. Build the rows.
 6. **One transaction:** upsert the value rows (unique key), set the version to `extracted`, then run carry-over for versions after the first.
 7. On any error: set `failed` with the reason. `POST /documents/:id/retry` sets the version back to `queued` and re-enqueues; on any other status it changes nothing and returns `409`. An impatient second click therefore cannot start a second run.
 
-**Reconciler** (at worker boot and every ~30 s)
+**Reconciler** (immediately at worker start, then every 10 s by default)
 
-- `extracting` with an expired lease: set back to `queued` and re-enqueue. Past the maximum attempts: set to `failed`.
+- `extracting` with an expired lease: set back to `queued` and re-enqueue. After 3 consecutive expired leases (`expired_leases`; a retry resets it): set to `failed` with the reason.
 - `queued` with no job in Redis, or older than a threshold: re-enqueue.
 - After `FLUSHALL` and a restart, this alone restores everything. Do not rely on BullMQ stalled-job recovery.
 - Use job ids like `versionId:attempt` (or remove completed jobs) so BullMQ does not ignore a re-add.

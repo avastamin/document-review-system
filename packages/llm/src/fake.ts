@@ -3,7 +3,7 @@ import { parseOutput } from "./output.js";
 import { buildPrompt } from "./prompt.js";
 import { LlmError, type ExtractOptions, type ExtractionRequest, type ExtractionResult, type LlmClient } from "./types.js";
 
-export const FAKE_FAILURES = ["none", "error", "malformed", "hallucinate"] as const;
+export const FAKE_FAILURES = ["none", "error", "malformed", "hallucinate", "hang"] as const;
 export type FakeFailure = (typeof FAKE_FAILURES)[number];
 
 export type FakeLlmOptions = {
@@ -57,6 +57,16 @@ function abortableDelay(ms: number, signal: AbortSignal | undefined, prompt: str
   });
 }
 
+// No timer: Node caps setTimeout at about 24.8 days and treats larger delays
+// as 1 ms, so "wait forever" must be a promise only the abort can settle.
+function untilAborted(signal: AbortSignal | undefined, prompt: string): Promise<never> {
+  return new Promise((_, reject) => {
+    const abort = () => reject(new LlmError("fake LLM call aborted (it was hanging)", prompt));
+    if (signal?.aborted) return abort();
+    signal?.addEventListener("abort", abort, { once: true });
+  });
+}
+
 /** Deterministic stand-in for a real provider, used by tests and drills. */
 export class FakeLlmClient implements LlmClient {
   readonly model = "fake";
@@ -66,6 +76,9 @@ export class FakeLlmClient implements LlmClient {
   async extract(request: ExtractionRequest, options: ExtractOptions = {}): Promise<ExtractionResult> {
     const prompt = JSON.stringify(buildPrompt(request), null, 2);
     const delayMs = this.options.delayMs ?? 0;
+    // "hang": a provider that never answers. Only an abort (the worker's
+    // deadline, or a shutdown) ends the call.
+    if (this.options.failure === "hang") await untilAborted(options.signal, prompt);
     if (delayMs > 0) await abortableDelay(delayMs, options.signal, prompt);
 
     switch (this.options.failure ?? "none") {
@@ -77,6 +90,7 @@ export class FakeLlmClient implements LlmClient {
         return { model: this.model, prompt, rawResponse, output: parseOutput(JSON.parse(rawResponse), prompt, rawResponse) };
       }
       case "none":
+      case "hang":
       case "hallucinate": {
         const respond = this.options.failure === "hallucinate" ? hallucinate : (this.options.respond ?? reportNothing);
         const output = respond(request);

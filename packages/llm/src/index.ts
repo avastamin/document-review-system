@@ -13,8 +13,6 @@ export { FakeLlmClient, FAKE_FAILURES, type FakeFailure, type FakeLlmOptions } f
 export { UnavailableLlmClient } from "./unavailable.js";
 
 export const DEFAULT_MODEL = "claude-sonnet-5-5";
-// SDK retries on 429, 5xx and connection errors.
-const MAX_RETRIES = 2;
 
 const envSchema = z.object({
   // The real client is the default; the fake is opt-in for tests and drills.
@@ -27,10 +25,18 @@ const envSchema = z.object({
 });
 
 export type CreateLlmOptions = {
-  // Upper bound on one extract() call including retries. The worker passes a
-  // value below its lease so a hung call can never outlive the claim.
-  maxDurationMs: number;
+  // Timeout for one HTTP request to the provider.
+  attemptTimeoutMs: number;
+  // Total budget for one extract() call. The SDK gets as many retries (on 429,
+  // 5xx, connection errors and timeouts) as whole attempts fit in it; the
+  // caller still enforces the deadline itself, since backoff adds time.
+  deadlineMs: number;
 };
+
+/** How many SDK retries fit after the first attempt: 90 s / 30 s -> 3 attempts -> 2 retries. */
+export function retriesWithin(deadlineMs: number, attemptTimeoutMs: number): number {
+  return Math.max(0, Math.floor(deadlineMs / attemptTimeoutMs) - 1);
+}
 
 /** Pick the client from environment variables. Never throws on bad config. */
 export function createLlmClient(env: NodeJS.ProcessEnv, options: CreateLlmOptions): LlmClient {
@@ -50,7 +56,7 @@ export function createLlmClient(env: NodeJS.ProcessEnv, options: CreateLlmOption
     apiKey,
     model: config.LLM_MODEL,
     effort: config.LLM_EFFORT,
-    maxRetries: MAX_RETRIES,
-    timeoutMs: Math.floor(options.maxDurationMs / (MAX_RETRIES + 1)),
+    maxRetries: retriesWithin(options.deadlineMs, options.attemptTimeoutMs),
+    timeoutMs: options.attemptTimeoutMs,
   });
 }

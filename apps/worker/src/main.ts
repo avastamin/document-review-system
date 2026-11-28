@@ -10,16 +10,21 @@ import { reconcile } from "./reconciler.js";
 
 const config = loadConfig();
 const pool = createPool(config.DATABASE_URL);
-// An LLM call, retries included, must finish well inside the lease, so a hung
-// request can never outlive the claim even if heartbeats keep it alive.
-const llm = createLlmClient(process.env, { maxDurationMs: config.LEASE_SECONDS * 1000 * 0.75 });
+// Each LLM request has its own timeout; the SDK retries as many times as fit
+// in the extraction deadline. The worker enforces the deadline itself as well,
+// because retry backoff can push the SDK's total past it.
+const llm = createLlmClient(process.env, {
+  attemptTimeoutMs: config.LLM_ATTEMPT_TIMEOUT_SECONDS * 1000,
+  deadlineMs: config.EXTRACTION_DEADLINE_SECONDS * 1000,
+});
 const fieldDefinitions = await loadFieldDefinitions();
 const redis = redisOptionsFromUrl(config.REDIS_URL);
 const queue = createExtractionQueue(redis);
 
 // Log the provider, never any key.
 console.log(
-  `worker starting: llm model=${llm.model}, lease=${config.LEASE_SECONDS}s, ` +
+  `worker starting: llm model=${llm.model}, lease=${config.LEASE_SECONDS}s (heartbeat ${config.HEARTBEAT_SECONDS}s), ` +
+    `deadline=${config.EXTRACTION_DEADLINE_SECONDS}s (per LLM request ${config.LLM_ATTEMPT_TIMEOUT_SECONDS}s), ` +
     `reconcile every ${config.RECONCILE_INTERVAL_SECONDS}s, concurrency=${config.WORKER_CONCURRENCY}`,
 );
 
@@ -33,7 +38,18 @@ let shuttingDown = false;
 
 // One job, start to finish, including the wake-ups it sends afterwards.
 async function handle(versionId: string, signal: AbortSignal): Promise<void> {
-  const result = await processVersion({ pool, llm, fieldDefinitions, leaseSeconds: config.LEASE_SECONDS }, versionId, signal);
+  const result = await processVersion(
+    {
+      pool,
+      llm,
+      fieldDefinitions,
+      leaseSeconds: config.LEASE_SECONDS,
+      heartbeatSeconds: config.HEARTBEAT_SECONDS,
+      deadlineSeconds: config.EXTRACTION_DEADLINE_SECONDS,
+    },
+    versionId,
+    signal,
+  );
   console.log(`version ${versionId}: ${result.outcome}`);
   if (result.outcome === "released") released.push({ versionId, attempts: result.attempts });
   // Versions of one document run in order: when one finishes, wake the next.

@@ -22,7 +22,7 @@ That starts Postgres, Redis, a one-shot `migrate` service (migrations, then an i
 
 **What to click first.** Open *Invoice — Meridian Office Supplies*. Approve all five values. At the bottom of the page, upload `fixtures/documents/invoice-001.v2.pdf` as a new version. When it finishes (a few seconds), exactly two values come back as **Changed, needs review** (due date and total amount), each with the previous value, quote and review beside it; the other three show **Carried over · approved**. The version selector opens version 1, read-only, with its own text.
 
-**Local development.** `corepack enable` (pnpm is pinned in `package.json`), `pnpm install`, `docker compose up -d postgres redis` (integration tests use a real Postgres and Redis), then `pnpm turbo run build test lint typecheck`. That one command runs every test: 145 tests, of which the real-LLM acceptance test is skipped unless you point it at a running stack:
+**Local development.** `corepack enable` (pnpm is pinned in `package.json`), `pnpm install`, `docker compose up -d postgres redis` (integration tests use a real Postgres and Redis), then `pnpm turbo run build test lint typecheck`. That one command runs every test: 149 tests, of which the real-LLM acceptance test is skipped unless you point it at a running stack:
 
 ```sh
 cd apps/api && ACCEPTANCE_BASE_URL=http://localhost:3000 pnpm vitest run src/acceptance.test.ts
@@ -72,27 +72,30 @@ reviews              append-only: action (approve | correct), corrected_value, n
 
 1. **Upload** (`POST /documents`, `POST /documents/:id/versions`): validate (PDF bytes, size, type), insert the version as `queued` and make it current in one transaction, then add a job. If adding the job fails, the upload still succeeds (202); the reconciler adds it later. Uploads never wait for parsing or the LLM.
 2. **Claim:** one `UPDATE document_versions SET status='extracting', attempts=attempts+1, lease_expires_at=... WHERE id=$1 AND status='queued' AND NOT EXISTS (an earlier version of the same document that is queued or extracting) RETURNING ...`. Two workers racing on the same row: one wins, the other gets no row and stops. Versions of one document run in order.
-3. **Work:** parse the PDF, save `parsed_text`, call the LLM, validate every quote. A heartbeat renews the lease every lease/3.
+3. **Work:** parse the PDF, save `parsed_text`, call the LLM, validate every quote. Two separate clocks run meanwhile:
+   - **Lease (is the worker alive?):** 20 s, renewed by a heartbeat every 7 s. It never limits how long the work may take.
+   - **Extraction deadline (is the work hung?):** 90 s per attempt, enforced by the worker; each LLM request times out after 30 s and the SDK retries within that budget. When the deadline passes, the worker aborts the call and marks the version `failed` ("extraction deadline of 90 s exceeded…"), retryable like any failure.
 4. **Finish, in one transaction:** set `extracted` (only if `attempts` still matches this worker's claim, so a worker that lost its lease cannot write), insert the values, run carry-over. Any error sets `failed` with the reason, under the same check. Then the next queued version of that document is woken.
-5. **Reconciler** (worker boot and every 30 s): an `extracting` row whose lease expired goes back to `queued`, or to `failed` after 3 consecutive expired leases; every `queued` row gets a job if Redis has none. Job ids include the attempt number (`v12-a1`), so a re-add after a retry is never dropped as a duplicate. BullMQ's own stalled-job recovery is never relied on.
+5. **Reconciler** (immediately at worker start, then every 10 s): an `extracting` row whose lease expired goes back to `queued`, or to `failed` after 3 consecutive expired leases; every `queued` row gets a job if Redis has none. Job ids include the attempt number (`v12-a1`), so a re-add after a retry is never dropped as a duplicate. BullMQ's own stalled-job recovery is never relied on.
 6. **Graceful shutdown** (SIGTERM): stop taking jobs, abort the LLM call, put the claimed row back to `queued` (fenced the same way; not counted as a crash), then re-enqueue it.
 
-**Failure drills** (full evidence in [docs/DRILLS.md](docs/DRILLS.md), all re-run on the current code with default settings and a fake LLM taking 20 s):
+**Failure drills** (full evidence in [docs/DRILLS.md](docs/DRILLS.md); default settings, a fake LLM taking 20 s; the timing-dependent drills were re-run after the lease and deadline were split):
 
 | Drill | Result |
 |---|---|
-| Kill the worker mid-extraction | Recovered through the lease; done 83 s later, one set of values |
+| Kill the worker mid-extraction | Recovered through the lease; done 43 s later, one set of values |
 | Restart the worker mid-extraction | Handed back gracefully; done 22 s later |
-| `FLUSHALL` + `docker compose restart` | Queued job rebuilt from Postgres; in-flight work recovered through the lease; 83 s |
-| `FLUSHALL` + `docker compose stop` / `up` | Graceful hand-back; 46 s |
+| `FLUSHALL` + `docker compose restart` | Queued job rebuilt from Postgres; in-flight work recovered through the lease; 42 s |
+| `FLUSHALL` + `docker compose stop` / `up` | Graceful hand-back; 45 s |
+| LLM call hangs | Lease kept alive by the heartbeat; the worker aborted the call at the 90 s deadline and marked the version `failed`; retry succeeds |
 | Retry clicked twice; two workers on duplicate jobs | 202 + 409; 16 jobs for 4 versions → 4 extractions, 12 refused |
 | Bad key, timeout, malformed LLM output | `failed` with the reason; retry after the fix succeeds |
 | Hallucinated quotes | Every field became a gap; no value kept |
 | Non-PDF, unknown type, too big, corrupt PDF, no text layer | 400 / 400 / 413, nothing stored; the last two fail visibly with reasons |
 | New versions during extraction | Strictly in order, each linked to its baseline |
-| Postgres stopped 25 s | API returned 503 with no internal details; worker survived; recovered |
+| Postgres stopped 25 s | API returned 503 with no internal details; worker survived; recovered 47 s after the stop |
 
-Caveat: `docker compose restart` signals Postgres and the worker at the same time, so the graceful hand-back cannot reach the database and recovery falls back to the lease (about 80 s instead of about 20 s). `docker compose stop` respects the dependency order.
+Caveat: `docker compose restart` signals Postgres and the worker at the same time, so the graceful hand-back cannot reach the database and recovery falls back to the lease (about 42 s instead of about 22 s with the 20 s fake extraction). `docker compose stop` respects the dependency order.
 
 ## Evidence and carry-over
 
@@ -147,8 +150,8 @@ Carry-over runs in the same transaction as the values and the status change. Run
 - **Structured output, not a forced tool call.** Forced `tool_choice` returns HTTP 400 on the current models (Sonnet 5.5, Opus 5.5, Fable 5.1+). Structured output guarantees schema-valid JSON on them. The model is configurable (`LLM_MODEL`).
 - **No `temperature` is sent.** Current models reject sampling parameters. Stability comes from the schema, the prompt and a carry-over rule that does not depend on quote boundaries. The invoice acceptance test gave the same result in 3 of 3 runs, and three full extractions of all sample documents gave identical values and quotes.
 - **The schema has no nullable fields.** The API allows at most 16 union-typed (nullable) parameters per schema; 6 fields × 3 nullable properties failed with a 400. Each field is instead a required `{found: boolean, value, evidence, reason}` object of plain strings, which works for any number of fields.
-- **Timeouts follow the lease.** The LLM call gets 75% of the lease, split across 3 attempts: with the default 60 s lease, 15 s per attempt. Real one-page extractions took 2.4 to 4.9 s.
-- **"Max attempts" means consecutive expired leases** (`expired_leases`, default limit 3), not total attempts. An LLM or parse error fails the version at once; a retry resets the counter. `attempts` itself only grows, because it is the fencing token.
+- **The lease and the extraction deadline are separate.** The lease (20 s, heartbeat every 7 s) only proves the worker is alive, so a dead worker is noticed in about 30 s. The deadline (90 s per attempt, 30 s per LLM request, so up to 3 requests) catches a hung call; the worker enforces it itself because the SDK's backoff between retries can push its own total past 90 s, so when every request times out the reason reads "extraction deadline … exceeded". Real one-page extractions took 2.4 to 4.9 s. All of these are set in `docker-compose.yml` (`LEASE_SECONDS`, `HEARTBEAT_SECONDS`, `RECONCILE_INTERVAL_SECONDS`, `MAX_EXPIRED_LEASES`, `EXTRACTION_DEADLINE_SECONDS`, `LLM_ATTEMPT_TIMEOUT_SECONDS`).
+- **"Max attempts" means consecutive expired leases** (`expired_leases`, default limit 3), not total attempts. An LLM or parse error, or a missed deadline, fails the version at once; a graceful shutdown hands it back without counting; a retry resets the counter. `attempts` itself only grows, because it is the fencing token.
 - **The document is data.** It goes inside `<document>` delimiters in the user message; the instructions are in the system prompt and say to ignore anything inside the document. A `</document>` inside the PDF text is broken up so it cannot close the block early.
 
 ## Inspecting a run
@@ -188,6 +191,6 @@ Failed attempts keep their prompt and, when there was one, the raw response, so 
 
 - **Database:** pagination and filtering on the list; the list's progress counts precomputed or cached instead of computed per request; indexes already exist on status and on expiring leases; PDFs and parsed text moved to object storage instead of `bytea`.
 - **Queue and LLM:** worker concurrency sized to the provider's rate limits, with backoff on 429s; per-client fairness so one large upload does not starve others; the Message Batches API for bulk backfills at half the cost; prompt caching for the fixed system prompt and schema.
-- **Reconciler:** batched and paginated (today it reads every queued row each pass), and run by one elected worker instead of all of them.
+- **Reconciler:** batched and paginated (today every worker reads every queued row every 10 s), and run by one elected worker instead of all of them.
 - **Live updates:** a push channel (SSE) instead of polling.
 - **Operations:** metrics on queue depth, time in each status, failure reasons and LLM cost per document; read replicas for the review screens.
