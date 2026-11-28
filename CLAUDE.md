@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Take-home assignment: PDFs in, an LLM extracts values, a human reviews them. Requirements are in `docs/BRIEF.md`. The build plan, decisions and milestones are in `docs/PLAN.md`. Read both before doing anything. If they disagree, `docs/BRIEF.md` wins.
+Take-home assignment: PDFs in, an LLM extracts values, a human reviews them. Requirements are in `docs/BRIEF.md` (the assignment text from Lomi Labs; it is not committed to this repo). The build plan, decisions and milestones are in `docs/PLAN.md`. Read both before doing anything. If they disagree, `docs/BRIEF.md` wins.
 
 The owner must be able to explain and defend every line in an interview. Work so that this is possible.
 

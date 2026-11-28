@@ -4,14 +4,16 @@ PDFs come in, an LLM extracts the values each document type needs, and a person 
 
 ## Run it
 
-You need Docker. For a real extraction you need an Anthropic API key.
+You need Docker with Compose 2.24 or later (the compose file uses `env_file` with `required: false`), and free host ports 8088, 3000, 55432 and 56379. For a real extraction you need an Anthropic API key. For local development (tests, lint) you also need Node 20.19 or later with corepack.
 
 ```sh
-cp .env.example .env        # then put your key in ANTHROPIC_API_KEY
+cp .env.example .env        # then REPLACE your-key-here with your real key in ANTHROPIC_API_KEY
 docker compose up --build
 ```
 
-That starts Postgres, Redis, a one-shot `migrate` service (migrations, then an idempotent seed of version 1 of the three sample documents), the API, the worker and the web UI. The worker uses the real Anthropic client by default (`LLM_PROVIDER=anthropic`, `LLM_MODEL=claude-sonnet-5-5`). Without a key the stack still starts; the documents show `failed` with "ANTHROPIC_API_KEY is not set. Add it to .env (see .env.example), restart the worker, then retry." Following that message works: with the key added, `docker compose up -d worker`, then retry each document (the Retry button in the UI, or `POST /documents/:id/retry`); this was tested through the API on all three seeded documents.
+Replace the placeholder, do not just add to the file: if `ANTHROPIC_API_KEY` is left as `your-key-here`, the documents fail with an Anthropic `401 authentication_error`.
+
+That starts Postgres, Redis, a one-shot `migrate` service (migrations, then an idempotent seed of version 1 of the three sample documents), the API, the worker and the web UI. The worker uses the real Anthropic client by default (`LLM_PROVIDER=anthropic`, `LLM_MODEL=claude-sonnet-5-5`). Without a key the stack still starts; when there is no `.env` or the key is empty, the documents show `failed` with "ANTHROPIC_API_KEY is not set. Add it to .env (see .env.example), restart the worker, then retry." Following that message works: with the key added, `docker compose up -d worker`, then retry each document (the Retry button in the UI, or `POST /documents/:id/retry`); this was tested through the API on all three seeded documents.
 
 | What | Where |
 |---|---|
@@ -19,6 +21,8 @@ That starts Postgres, Redis, a one-shot `migrate` service (migrations, then an i
 | API | http://localhost:3000 |
 | Postgres (for tests and inspection) | `localhost:55432`, user/password/db `drs` |
 | Redis (for tests) | `localhost:56379` |
+
+**Stop and reset.** `docker compose down` stops the stack and keeps the data; `docker compose down -v` also deletes the database volume, so the next `docker compose up` starts from a clean, freshly seeded database.
 
 **What to click first.** Open *Invoice — Meridian Office Supplies*. Approve all five values. At the bottom of the page, upload `fixtures/documents/invoice-001.v2.pdf` as a new version. When it finishes (a few seconds), exactly two values come back as **Changed, needs review** (due date and total amount), each with the previous value, quote and review beside it; the other three show **Carried over · approved**. The version selector opens version 1, read-only, with its own text.
 
@@ -28,7 +32,9 @@ That starts Postgres, Redis, a one-shot `migrate` service (migrations, then an i
 cd apps/api && ACCEPTANCE_BASE_URL=http://localhost:3000 pnpm vitest run src/acceptance.test.ts
 ```
 
-It uploads a copy of invoice v1, approves everything, uploads v2 and asserts that exactly `due_date` and `total_amount` are pending. It skips itself if the stack has no key. It passed 3 out of 3 runs against `claude-sonnet-5-5`.
+It uploads a copy of invoice v1, approves everything, uploads v2 and asserts that exactly `due_date` and `total_amount` are pending. It skips itself if the stack has no key. It passed 3 out of 3 runs against `claude-sonnet-5-5`. Each run adds one extra document to the running stack.
+
+The integration tests create their own `drs_test_*` databases in the stack's Postgres server (and use a separate Redis database index); they never touch the stack's own data.
 
 ## Layout
 
@@ -173,6 +179,8 @@ SELECT r.attempt, r.model, r.error, r.finished_at - r.started_at AS took,
  ORDER BY r.attempt DESC;
 ```
 
+The `prompt` column holds the whole request, including the output schema, so it is very wide: turn on expanded output with `\x` in psql first, or leave `r.prompt` out of the query.
+
 Failed attempts keep their prompt and, when there was one, the raw response, so a rejected or malformed answer can be read after the fact.
 
 ## What was cut, and what comes next
@@ -185,7 +193,7 @@ Failed attempts keep their prompt and, when there was one, the raw response, so 
 - **Reviews on a superseded version are not propagated** to the newer version (see carry-over).
 - **The Docker image keeps dev dependencies** (simpler build; larger image). Next: `turbo prune` and a production install.
 - **The acceptance test needs a running stack.** It is not part of the default test run.
-- **Not verified:** a full run from a fresh `git clone` on another machine (drill 9; the clean `docker compose down -v && docker compose up --build` on this machine was verified); accessibility beyond keyboard use of the review buttons and hand-chosen contrast; browsers other than Chromium.
+- **Not verified:** a run on a different machine. A fresh `git clone` on this machine was verified (drill 9): it built with `--no-cache` and started with no manual fixes, the seeded documents were extracted 15 s after `docker compose up`, the invoice-and-v2 flow worked in the browser, and the full check suite passed. Base images and npm packages were already cached on this machine, so a first build elsewhere will take longer. Also not verified: accessibility beyond keyboard use of the review buttons and hand-chosen contrast; browsers other than Chromium.
 
 ## At 10,000 documents
 

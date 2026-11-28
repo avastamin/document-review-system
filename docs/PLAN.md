@@ -2,7 +2,7 @@
 
 Deadline: **Sat 28 Nov 2026, 23:59 UTC** (Sun 29 Nov, 05:59 in Dhaka). Target submission: **Sat 28 Nov, 18:00 UTC**.
 
-The requirements are in `docs/BRIEF.md`. This file is the build plan. Where the two disagree, the brief wins.
+The requirements are in `docs/BRIEF.md` (the assignment text from Lomi Labs; it is not committed to this repo). This file is the build plan. Where the two disagree, the brief wins.
 
 ## 1. Principles
 
